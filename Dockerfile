@@ -1,7 +1,7 @@
 # Streamable HTTP image for running one shared server for a team.
 #   docker run -p 8000:8000 -e GRAYLOG_URL=... -e GRAYLOG_TOKEN=... -e GRAYLOG_MCP_HTTP_TOKEN=... graylog-mcp
 # Base images are pinned by digest; Dependabot updates the tag and the digest together.
-FROM ghcr.io/astral-sh/uv:0.13.9@sha256:d3b601f0c7b118bc1753febf7c41cc80981df678445e0254284eecf84db79a7d AS uv
+FROM ghcr.io/astral-sh/uv:0.13.11@sha256:1ea230654c80de5037be1cee4885211349a1cbae3606d4d69c9bd975783759e1 AS uv
 
 FROM python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90 AS build
 COPY --from=uv /uv /usr/local/bin/uv
