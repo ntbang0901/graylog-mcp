@@ -1,9 +1,9 @@
 # Streamable HTTP image for running one shared server for a team.
 #   docker run -p 8000:8000 -e GRAYLOG_URL=... -e GRAYLOG_TOKEN=... -e GRAYLOG_MCP_HTTP_TOKEN=... graylog-mcp
 # Base images are pinned by digest; Dependabot updates the tag and the digest together.
-FROM ghcr.io/astral-sh/uv:0.13.9@sha256:d3b601f0c7b118bc1753febf7c41cc80981df678445e0254284eecf84db79a7d AS uv
+FROM ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af AS uv
 
-FROM python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90 AS build
+FROM python:3.14-slim@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS build
 COPY --from=uv /uv /usr/local/bin/uv
 WORKDIR /src
 COPY pyproject.toml uv.lock README.md LICENSE ./
@@ -12,7 +12,7 @@ COPY src ./src
 RUN uv export --locked --no-dev --no-emit-project --no-hashes -o requirements.txt \
     && uv build --wheel --out-dir /dist
 
-FROM python:3.13-slim@sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90
+FROM python:3.14-slim@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 COPY --from=build /src/requirements.txt /dist/*.whl /tmp/
 # Debian security fixes land before the next base image does; CI scans the result
