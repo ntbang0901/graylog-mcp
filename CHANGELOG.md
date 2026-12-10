@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-10
+
 ### Added
 - The Operations window offers 6 hours and 7 days besides 15 minutes, 1 hour and 24 hours. A window longer than a day
   (7 days there and on the Overview) is shown blurred until the reader agrees to load it, after a warning that it reads
