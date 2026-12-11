@@ -44,6 +44,38 @@ def explorer(request, tmp_path):
     return client, fake
 
 
+@pytest.mark.parametrize("version", VERSIONS)
+async def test_a_latency_field_logged_as_text_gives_way_to_a_numeric_one(tmp_path, version):
+    from graylog_mcp.admin.app import AdminState, build_app
+
+    fake = FakeGraylog(version)
+    for i, took in enumerate((100, 200, 300)):
+        _add(fake, seconds_ago=60 - i, source="acme-api", route="/pay", duration_ms=f"{took} ms", elapsed_ms=took)
+    cfg = tmp_path / ".graylog-mcp.toml"
+    cfg.write_text('[instances.main]\nurl = "https://graylog.test"\ntoken_env = "TEST_GRAYLOG_TOKEN"\n', "utf-8")
+    state = AdminState(tmp_path, cfg, "tok", transport=fake.transport, allowed_hosts=("testserver",))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=build_app(state)), base_url="http://testserver",
+                                 headers={"X-Admin-Token": "tok"}) as client:  # fmt: skip
+        response = await client.get("/api/explorer/dashboard", params={"range": "1h"})
+    assert response.status_code == 200, response.text
+    d = response.json()
+    assert d["fields"]["latency"] == "elapsed_ms"
+    assert d["endpoints"]["rows"][0]["latency_ms"]["p50"] == 200
+
+
+async def test_a_latency_field_one_index_holds_as_text_leaves_the_dashboard_working_without_percentiles(explorer):
+    client, fake = explorer
+    # older than the rest: the field list reports the newest index, which holds it as a number
+    _add(fake, seconds_ago=1200, source="acme-api", service="payment", route="/pay", took_ms="slow")
+    async with client:
+        response = await client.get("/api/explorer/dashboard", params=Q)
+    assert response.status_code == 200, response.text
+    d = response.json()
+    pay = {r["endpoint"]: r for r in d["endpoints"]["rows"]}["/pay"]
+    assert pay["count"] == 7 and pay["latency_ms"] == {"p50": None, "p95": None, "p99": None} and pay["slow"] == {}
+    assert "'took_ms' is stored as text" in d["endpoints"]["note"]
+
+
 def _clean(response: httpx.Response) -> None:
     assert CARD not in response.text and "fake-secret" not in response.text
 

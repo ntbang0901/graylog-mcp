@@ -197,11 +197,14 @@ async def source_breakdown(
         route = normalize_route(values["operation"]) if source.normalize else values["operation"]
         earlier[(values.get("service", ""), values.get("method", ""), route)] += n
     sem = asyncio.Semaphore(4)
+    notes: set[str] = set()
 
     async def one(key: tuple[str, str, str]) -> dict[str, Any]:
         svc, method, route = key
         async with sem:
             agg = await s.aggregate(queries[key], [], 1, metrics(source))
+        if agg.note:
+            notes.add(agg.note)
 
         def count(values: dict[tuple[str, ...], int] | None) -> int | None:
             return sum(values.get(identity, 0) for identity in identities[key]) if values is not None else None
@@ -256,6 +259,7 @@ async def source_breakdown(
         "raw_values_capped": clipped,
         "without_field": missing,
         "covered": sum(r["count"] for r in out),
+        "note": " ".join(sorted(notes)) or None,
         **({"trend": {**moved.meta(), "capped": source.normalize and len(moved.before) > cap}} if moved else {}),
     }
 
@@ -391,6 +395,8 @@ async def function_part(
     agg, edges = await asyncio.gather(s.aggregate(q, [child], top + 1, metrics(w)), read_callers())
     if agg.sampled is not None:
         raise ToolInputError(f"{w.name}: function field must support exact terms aggregations")
+    if agg.note:
+        notes.append(agg.note)
     rows, missing = agg.split_missing()
     items = {str(r.keys[0]): summary(w, r.values) for r in rows[:top]}
     names = list(items)
@@ -731,13 +737,13 @@ async def operation_series(
 
 async def validate_numeric_role(s: Scope, source: Workload, role: str) -> None:
     name = source.fields[role]
-    types = {f["name"]: f.get("type") for f in await s.gl.fields()}
-    numeric = {"long", "int", "integer", "double", "float", "short", "byte", "scaled_float", "numeric"}
-    if types.get(name) and types[name] not in numeric:
+    if not await s.gl.is_numeric(name):
         raise ToolInputError(f"{source.name}: {role} field must be numeric")
     # Also validate on versions that do not report field types.
     metric = Metric("percentile", name, 95)
     agg = await s.aggregate(and_queries(s.query, source.query), [], 1, [metric])
+    if agg.note:
+        raise ToolInputError(f"{source.name}: {role} field must be numeric: {agg.note}")
     value = agg.rows[0].values.get(metric.name) if agg.rows else None
     if not isinstance(value, int | float) or isinstance(value, bool):
         raise ToolInputError(f"{source.name}: {role} field has no numeric values")

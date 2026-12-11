@@ -531,6 +531,21 @@ class FakeGraylog:
             return self.json(404, {"message": "HTTP 404 Not Found"})
         return self.json(404, {"message": "HTTP 404 Not Found"})
 
+    def _numeric_metric_error(self, metrics: list[tuple[str, str | None]]) -> str | None:
+        """OpenSearch refuses a value metric over a field any index maps as keyword, failing the whole search, while
+        the field list reports one type (the first message's here): a string value anywhere is such an index."""
+        for function, name in metrics:
+            numbers_only = function in ("percentile", "avg", "sum") or (
+                function in ("min", "max") and name != "timestamp"
+            )
+            if numbers_only and name and any(isinstance(m.get(name), str) for m in self.messages):
+                kind = "percentiles" if function == "percentile" else function
+                return (
+                    "Unable to perform search query: OpenSearch exception [type=illegal_argument_exception, "
+                    f"reason=Field [{name}] of type [keyword] is not supported for aggregation [{kind}]]"
+                )
+        return None
+
     def _field_type(self, name: str) -> str:
         if name == "timestamp":
             return "date"
@@ -671,6 +686,10 @@ class FakeGraylog:
                     if any(f in TEXT_FIELDS for _, f, _ in self._group_keys(st)):
                         results[q["id"]] = {"query": q, "search_types": {}, "state": "FAILED", "errors": [
                             {"description": TEXT_FIELD_ERROR, "type": "search_type", "query_id": q["id"]}]}  # fmt: skip
+                        break
+                    if bad := self._numeric_metric_error([(s["type"], s.get("field")) for s in st["series"]]):
+                        results[q["id"]] = {"query": q, "search_types": {}, "state": "FAILED", "errors": [
+                            {"description": bad, "type": "query", "query_id": q["id"]}]}  # fmt: skip
                         break
                     sts[st["id"]] = self.pivot(st, hits)
             results.setdefault(q["id"], {"query": q, "search_types": sts, "errors": [], "state": "COMPLETED"})
@@ -844,6 +863,8 @@ class FakeGraylog:
             return self.json(400, {"type": "ApiError", "message": TOO_MANY_CLAUSES})
         if any(g["field"] in TEXT_FIELDS for g in groups):
             return self.json(400, {"type": "ApiError", "message": TEXT_FIELD_ERROR})
+        if bad := self._numeric_metric_error([(m["function"], m.get("field")) for m in body["metrics"]]):
+            return self.json(400, {"type": "ApiError", "message": bad})
         buckets: dict[tuple, list[dict]] = {}
         for m in hits:
             key = tuple(m.get(g["field"], "(Empty Value)") for g in groups)

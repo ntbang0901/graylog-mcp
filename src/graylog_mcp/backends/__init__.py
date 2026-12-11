@@ -23,7 +23,7 @@ import difflib
 import logging
 import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from typing import Any, TypeVar
 
 import httpx
@@ -36,6 +36,7 @@ from graylog_mcp.backends.base import (
     MessageQuery,
     Metric,
     RawMessage,
+    is_number_type,
 )
 from graylog_mcp.backends.scripting import MISSING, ScriptingBackend
 from graylog_mcp.backends.universal import UniversalBackend
@@ -64,6 +65,10 @@ SAMPLE_SIZE = 1000  # messages read to count the values of a field Graylog canno
 SAMPLE_PAGE = 500
 TEXT_FIELDS = frozenset({"message", "full_message"})
 _OBJECT_ID = re.compile(r"^[0-9a-f]{24}$")
+# metrics over the values of a field, which OpenSearch/Elasticsearch compute only on numbers and dates
+VALUE_FUNCTIONS = frozenset({"min", "max", "avg", "sum", "percentile", "stddev", "variance"})
+# the cause they name when one of those meets a keyword field; Graylog passes it on in the search error
+_REFUSED_FIELD = re.compile(r"Field \[([^\]]+)\] of type \[[^\]]+\] is not supported for aggregation")
 
 
 def parse_version(raw: str) -> tuple[int, int, int]:
@@ -107,6 +112,15 @@ def _not_aggregatable(exc: GraylogError) -> bool:
     return "fielddata" in text or "not optimised for operations" in text or "not optimized for operations" in text
 
 
+def _refused_field(exc: GraylogError) -> str | None:
+    match = _REFUSED_FIELD.search(str(exc))
+    return match.group(1) if match else None
+
+
+def _over(metric: Metric, fields: Collection[str]) -> bool:
+    return metric.function in VALUE_FUNCTIONS and metric.field in fields
+
+
 def _demote(apis: list[str], denied: list[str]) -> None:
     """Keep refused APIs as a last resort, after the one that worked."""
     for name in denied:
@@ -128,8 +142,8 @@ class Graylog:
         self._backends: dict[str, Any] = {}
         self._streams: list[dict[str, Any]] | None = None
         self._streams_at = 0.0
-        self._field_names: set[str] | None = None
-        self._field_names_at = 0.0
+        self._field_types: dict[str, str | None] | None = None
+        self._field_types_at = 0.0
 
     # ------------------------------------------------------------------ detection
 
@@ -354,8 +368,11 @@ class Graylog:
     ) -> AggResult:
         await self.ensure()
         try:
-            return await self._within_clauses(
-                query, lambda q: self._aggregate(q, tr, streams, group_by, limit, metrics)
+            return await self._numbers_only(
+                metrics,
+                lambda kept: self._within_clauses(
+                    query, lambda q: self._aggregate(q, tr, streams, group_by, limit, kept)
+                ),
             )
         except GraylogError as exc:
             sampleable = len(group_by) == 1 and all(m.function == "count" or m.field == "timestamp" for m in metrics)
@@ -364,6 +381,39 @@ class Graylog:
                 return await self._sampled(query, tr, streams, group_by[0], limit, metrics)
             await self._explain(exc, query, tr, streams)
             raise
+
+    async def _numbers_only(
+        self, metrics: list[Metric], run: Callable[[list[Metric]], Awaitable[AggResult]]
+    ) -> AggResult:
+        """Run an aggregation without the metrics a text field cannot answer, rather than fail it whole. A field the
+        field list reports as text is left out up front; one the search backend refuses anyway (a field mapped as a
+        number in one index and as text in an older one) is left out and the search run again. Universal search on
+        4.x-5.x hides that cause, so there only the field list helps."""
+        dropped: list[str] = []
+        if fields := {m.field for m in metrics if m.function in VALUE_FUNCTIONS and m.field}:
+            try:
+                types = await self.field_types()
+            except AuthError:
+                raise
+            except GraylogError:
+                types = {}
+            dropped = sorted(f for f in fields if types.get(f) != "date" and not is_number_type(types.get(f)))
+        while True:
+            try:
+                kept = [m for m in metrics if not _over(m, dropped)]
+                if metrics and not kept:
+                    kept = [COUNT]  # a pivot without any series is never sent to Graylog
+                result = await run(kept)
+            except GraylogError as exc:
+                field = _refused_field(exc)
+                if field is None or field in dropped or not any(_over(m, (field,)) for m in metrics):
+                    raise
+                dropped.append(field)
+                continue
+            if dropped:
+                log.warning("instance %s: %s mapped as text; left out of the metrics", self.cfg.name, dropped)
+                result.dropped = tuple(dropped)
+            return result
 
     async def _sampled(
         self, query: str, tr: TimeRange, streams: tuple[str, ...], field: str, limit: int, metrics: list[Metric]
@@ -461,8 +511,11 @@ class Graylog:
         """Date histogram of one search: the count per bucket, or these metrics (percentiles too) per bucket."""
         await self.ensure()
         try:
-            return await self._within_clauses(
-                query, lambda q: self._backends["views"].histogram(q, tr, streams, interval, metrics)
+            return await self._numbers_only(
+                metrics or [],
+                lambda kept: self._within_clauses(
+                    query, lambda q: self._backends["views"].histogram(q, tr, streams, interval, kept or None)
+                ),
             )
         except GraylogError as exc:
             await self._explain(exc, query, tr, streams)
@@ -482,9 +535,11 @@ class Graylog:
         ``limit`` is the number of values kept per bucket."""
         await self.ensure()
         try:
-            return await self._within_clauses(
-                query,
-                lambda q: self._backends["views"].histogram_by(q, tr, streams, interval, field, limit, metrics),
+            return await self._numbers_only(
+                metrics,
+                lambda kept: self._within_clauses(
+                    query, lambda q: self._backends["views"].histogram_by(q, tr, streams, interval, field, limit, kept)
+                ),
             )
         except GraylogError as exc:
             await self._explain(exc, query, tr, streams)
@@ -541,11 +596,28 @@ class Graylog:
                 raise GraylogError(f"unknown stream {name!r} on instance '{self.cfg.name}'.{hint}")
         return tuple(dict.fromkeys(out))
 
+    async def field_types(self) -> dict[str, str | None]:
+        """Each field's type; None where Graylog does not say (``system/fields`` on an old server)."""
+        if self._field_types is None or time.monotonic() - self._field_types_at > STREAM_CACHE_SECONDS:
+            self._field_types = {
+                str(f["name"]): str(f["type"]) if f.get("type") else None for f in await self.fields() if f.get("name")
+            }
+            self._field_types_at = time.monotonic()
+        return self._field_types
+
     async def field_names(self) -> set[str]:
-        if self._field_names is None or time.monotonic() - self._field_names_at > STREAM_CACHE_SECONDS:
-            self._field_names = {str(f["name"]) for f in await self.fields() if f.get("name")}
-            self._field_names_at = time.monotonic()
-        return self._field_names
+        return set(await self.field_types())
+
+    async def is_numeric(self, field: str) -> bool:
+        """False only for a field Graylog maps as text: a percentile or average over it fails the whole search."""
+        kind = (await self.field_types()).get(field)
+        return is_number_type(kind)
+
+    async def latency_field(self) -> str | None:
+        """The first of ``latency_fields`` these logs have as a number. A default such as ``duration_ms`` can be a
+        string on one instance and a number on another, so a text one gives way to the next candidate."""
+        types = await self.field_types()
+        return next((f for f in self.cfg.latency_fields if f in types and is_number_type(types[f])), None)
 
     async def group_field(self, group_by: str) -> str:
         """The field behind a group name ('exception', 'logger') or the field itself. A default that does not exist

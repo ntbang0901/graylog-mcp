@@ -78,6 +78,15 @@ DEFAULT_ENDPOINT_FIELDS = ["route", "http_route", "path", "request_path", "uri",
 DEFAULT_STATUS_FIELDS = ["http_status", "status_code", "response_status", "status"]
 DEFAULT_SLOW_MS = (1000, 3000, 10000)
 LATENCY_UNITS = ("auto", "ms", "s")
+
+
+def resolve_latency_unit(unit: str, field: str | None) -> str:
+    """ "ms" or "s"; "auto" means seconds only for a field named like request_time or *_seconds."""
+    if unit != "auto":
+        return unit
+    return "s" if field == "request_time" or (field or "").endswith("_seconds") else "ms"
+
+
 # Lines that mark a process start/stop or a configuration reload.
 DEFAULT_CHANGE_QUERY = (
     '(message:Started AND message:"running for") OR "Shutting down" OR "Graceful shutdown" OR SIGTERM OR '

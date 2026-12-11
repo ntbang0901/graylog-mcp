@@ -547,7 +547,14 @@ async def test_admin_settings_by_scope(admin):
 
     detected = (await client.post("/api/detect", json={"instance": "erp/prod"})).json()
     applied = await client.post("/api/detect/apply", json={"suggested": detected["suggested"], "scope": "group:erp"})
-    assert applied.json()["ok"]
+    # a group's (or one environment's) settings wait as a proposal, with history and undo
+    proposal = applied.json()["proposal"]
+    assert proposal["status"] == "pending" and proposal["scope"] == "group:erp"
+    assert "version_fields" not in (await client.get("/api/scope?scope=group:erp")).json()["values"]
+    approved = await client.post(
+        "/api/operations", json={"action": "approve", "id": proposal["id"], "instance": "erp/prod"}
+    )
+    assert approved.json()["status"] == "approved"
     assert (await client.get("/api/scope?scope=group:erp")).json()["values"]["version_fields"] == ["app_version"]
 
 

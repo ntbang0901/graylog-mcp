@@ -18,8 +18,20 @@ import {
     attempt,
 } from "../store";
 import type { Fields, ScopeData } from "../scripts/types";
-import { SETTING_META, SETTING_SECTIONS } from "../fields";
+import {
+    type DetectApplyAnswer,
+    SETTING_META,
+    SETTING_SECTIONS,
+    detectApplied,
+    detectApplyBody,
+    fieldProposals,
+    fieldSetupPrompt,
+    fieldsInstance,
+} from "../fields";
+import { loadOperationStatus, operationStatuses } from "../operations";
 import { AsyncButton, Page, show, num } from "./UI";
+import { AgentPrompt } from "./AgentPrompt";
+import { ProposalCard } from "./ProposalCard";
 function ancestors(scope: string) {
     if (scope.startsWith("instance:")) {
         const e = instances.value.find((e) => e.name === scope.slice(9));
@@ -46,11 +58,28 @@ export function LogFields() {
         [detectEnv, setDetectEnv] = useState(""),
         [detectRange, setDetectRange] = useState("24h"),
         [detection, setDetection] = useState<Fields | null>(null),
+        [detectedRange, setDetectedRange] = useState("24h"),
         [detectError, setDetectError] = useState(""),
         [detectBusy, setDetectBusy] = useState(false),
         [selected, setSelected] = useState<Set<string>>(new Set()),
         [fresh, setFresh] = useState<Set<string>>(new Set()),
+        // The id of the proposal Detect's Apply saved, until the next detection or level
+        [proposed, setProposed] = useState(""),
+        [proposalError, setProposalError] = useState(""),
         seq = useRef(0);
+    // Settings of an environment or a group are proposed and approved; this environment's status lists them
+    const target = fieldsInstance(scope, instances.value),
+        status = target ? operationStatuses.value[target] : undefined,
+        shown = status
+            ? fieldProposals(status.proposals, scope)
+            : { pending: [], history: [] };
+    const promptInstance = target || detectEnv,
+        prompt = fieldSetupPrompt(
+            promptInstance,
+            scope.startsWith("group:") ? "group" : "instance",
+            instances.value.find((e) => e.name === promptInstance)?.group ??
+                null,
+        );
     const scopeLabel = () =>
         scopes.value.find((s) => s.scope === scope)?.label || "this level";
     const load = async () => {
@@ -109,6 +138,27 @@ export function LogFields() {
             seq.current++;
         };
     }, [scope, currentPage.value, !!state.value]);
+    const loadProposals = (instance: string) =>
+        loadOperationStatus(instance).catch((e) => {
+            setProposalError(errorText(e));
+        });
+    useEffect(() => {
+        setProposalError("");
+        if (currentPage.value !== "fields" || !state.value || !target) return;
+        let live = true;
+        loadOperationStatus(target).catch((e) => {
+            if (live) setProposalError(errorText(e));
+        });
+        return () => {
+            live = false;
+        };
+    }, [target, currentPage.value, !!state.value]);
+    // An approval or undo writes the config: the values of this level change with it
+    const decided = async () => {
+        await loadState();
+        await load();
+        void runDoctor();
+    };
     useEffect(() => {
         if (
             currentPage.value === "fields" &&
@@ -166,11 +216,13 @@ export function LogFields() {
         scopeChosen.value = true;
         fieldsScope.value = next;
         setDetection(null);
+        setProposed("");
         setFresh(new Set());
     };
     const runDetect = async () => {
         setDetectBusy(true);
         setDetection(null);
+        setProposed("");
         setDetectError("");
         try {
             const r = await api<Fields>("/api/detect", "POST", {
@@ -178,6 +230,7 @@ export function LogFields() {
                 range: detectRange,
             });
             setDetection(r);
+            setDetectedRange(detectRange);
             setSelected(
                 new Set([
                     ...Object.keys(r.suggested || {}),
@@ -400,6 +453,48 @@ export function LogFields() {
                 instance. The grey text is the value in effect, and the tag says
                 which level it comes from.
             </div>
+            {proposalError ? (
+                <div class="inline-msg mb-lg" role="alert">
+                    Could not read the proposals for {target}: {proposalError}
+                </div>
+            ) : (
+                status &&
+                (shown.pending.length > 0 || shown.history.length > 0) && (
+                    <section class="mb-lg" aria-label="Log field proposals">
+                        {shown.pending.length > 0 && (
+                            <h2>Waiting for approval</h2>
+                        )}
+                        {shown.pending.map((p) => (
+                            <ProposalCard
+                                key={p.id}
+                                p={p}
+                                instance={target}
+                                data={status}
+                                decided={decided}
+                            />
+                        ))}
+                        {shown.history.length > 0 && (
+                            <details>
+                                <summary>
+                                    Proposal history{" "}
+                                    <span class="muted">
+                                        {shown.history.length}
+                                    </span>
+                                </summary>
+                                {shown.history.map((p) => (
+                                    <ProposalCard
+                                        key={p.id}
+                                        p={p}
+                                        instance={target}
+                                        data={status}
+                                        decided={decided}
+                                    />
+                                ))}
+                            </details>
+                        )}
+                    </section>
+                )
+            )}
             <div class="fgrid">
                 <div id="s_form">
                     {error ? (
@@ -433,11 +528,24 @@ export function LogFields() {
                         })
                     )}
                 </div>
-                <aside class="fside" aria-label="Detect from your logs">
+                <aside class="fside" aria-label="Set up from your logs">
                     <div class="card">
                         <div class="card-head">
-                            <h2>Detect from your logs</h2>
+                            <h2>Set up with your agent</h2>
                         </div>
+                        <div class="muted small mb-xs">
+                            It confirms each field on the logs and proposes the
+                            settings. Nothing changes until you approve them on
+                            this page.
+                        </div>
+                        <AgentPrompt
+                            prompt={prompt}
+                            label={`Prompt for your agent${promptInstance ? ` · ${promptInstance}` : ""}`}
+                            copy="Copy prompt for your agent"
+                            placeholder="Add an environment to create its prompt."
+                            rows={6}
+                        />
+                        <div class="section-title">Detect from your logs</div>
                         <div class="muted small mb-xs">
                             Read-only: counts which fields your messages carry.
                         </div>
@@ -496,6 +604,14 @@ export function LogFields() {
                                 <div class="inline-msg mt-sm" role="alert">
                                     {detectError}
                                 </div>
+                            ) : proposed ? (
+                                <div class="inline-msg mt-sm" role="status">
+                                    Proposed: waiting for approval. Review it at
+                                    the top of this page.{" "}
+                                    <span class="mono small muted">
+                                        {proposed}
+                                    </span>
+                                </div>
                             ) : detection ? (
                                 !Object.keys(detection.suggested || {})
                                     .length ? (
@@ -535,28 +651,32 @@ export function LogFields() {
                                                 class="btn primary"
                                                 id="applyDetect"
                                                 run={async () => {
-                                                    const suggested =
-                                                        Object.fromEntries(
-                                                            Object.entries(
-                                                                detection.suggested as Fields,
-                                                            ).filter(([k]) =>
-                                                                selected.has(k),
+                                                    const result =
+                                                        detectApplied(
+                                                            await api<DetectApplyAnswer>(
+                                                                "/api/detect/apply",
+                                                                "POST",
+                                                                detectApplyBody(
+                                                                    detection,
+                                                                    selected,
+                                                                    scope,
+                                                                    detectedRange,
+                                                                ),
                                                             ),
+                                                            scopeLabel(),
                                                         );
-                                                    await api(
-                                                        "/api/detect/apply",
-                                                        "POST",
-                                                        {
-                                                            suggested,
-                                                            scope,
-                                                            app_packages:
-                                                                selected.has(
-                                                                    "__app_packages",
-                                                                )
-                                                                    ? detection.app_packages
-                                                                    : [],
-                                                        },
-                                                    );
+                                                    toast(result.message);
+                                                    setDetection(null);
+                                                    if (result.proposal) {
+                                                        setProposed(
+                                                            result.proposal,
+                                                        );
+                                                        if (target)
+                                                            await loadProposals(
+                                                                target,
+                                                            );
+                                                        return;
+                                                    }
                                                     setFresh(
                                                         new Set(
                                                             [...selected].map(
@@ -568,10 +688,6 @@ export function LogFields() {
                                                             ),
                                                         ),
                                                     );
-                                                    toast(
-                                                        `Applied to ${scopeLabel()}`,
-                                                    );
-                                                    setDetection(null);
                                                     dirty.value = null;
                                                     await loadState();
                                                     await load();
@@ -580,6 +696,13 @@ export function LogFields() {
                                             >
                                                 Apply to {scopeLabel()}
                                             </AsyncButton>
+                                            {target && (
+                                                <span class="hint">
+                                                    Saved as a proposal: nothing
+                                                    changes until you approve
+                                                    it.
+                                                </span>
+                                            )}
                                             <details class="full-line">
                                                 <summary>
                                                     Evidence (coverage = share

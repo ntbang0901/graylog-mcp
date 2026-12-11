@@ -89,6 +89,8 @@ export interface DashboardAnswer extends Header {
         more: boolean;
         covered?: number;
         without_field: number;
+        // why latency figures are missing: the field is stored as text in some indices
+        note?: string | null;
     } | null;
     slow_ms: number[];
     error_queries: { business: string | null; technical: string | null };

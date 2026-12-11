@@ -8,6 +8,19 @@ from typing import Any
 
 from graylog_mcp.timerange import TimeRange
 
+# field types Graylog reports for a mapping that percentiles, averages and range queries accept
+NUMERIC_TYPES = frozenset({"long", "int", "integer", "double", "float", "short", "byte", "scaled_float", "numeric"})
+
+
+def is_number_type(kind: str | None) -> bool:
+    """Whether a reported field type holds numbers; None (not reported) counts as one. A field mapped differently
+    across indices can be reported as ``compound(long,double)``: a number only when every mapping is one."""
+    if kind is None:
+        return True
+    if kind.startswith("compound(") and kind.endswith(")"):
+        return all(part.strip() in NUMERIC_TYPES for part in kind[len("compound(") : -1].split(","))
+    return kind in NUMERIC_TYPES
+
 
 @dataclass(frozen=True)
 class MessageQuery:
@@ -81,6 +94,15 @@ class AggResult:
     total: int | None = None  # all matching documents, grouped or not
     api: str = ""
     sampled: int | None = None  # counted over this many messages instead of the whole range
+    dropped: tuple[str, ...] = ()  # fields mapped as text whose metrics were left out: their values are absent
+
+    @property
+    def note(self) -> str | None:
+        """Why figures over ``dropped`` fields are missing, for the reader of a result that has none."""
+        if not self.dropped:
+            return None
+        names = ", ".join(repr(f) for f in self.dropped)
+        return f"{names} is stored as text in some indices, so Graylog cannot compute percentiles, sums or averages"
 
     def split_missing(self, metric: str = "count()") -> tuple[list[AggRow], int]:
         """Rows sorted by count, without the bucket of documents lacking the field; plus that bucket's count."""

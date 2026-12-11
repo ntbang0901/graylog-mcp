@@ -659,6 +659,8 @@ def build_app(state: AdminState) -> Starlette:
                 values.update({f"group_fields.{k}": v for k, v in value.items() if k in ("exception", "logger")})
             else:
                 values[key] = value
+        if scope.startswith(("instance:", "group:")):
+            return await propose_detected(scope, values, str(body.get("range") or "24h"))
         if body.get("app_packages") and scope == "global":
             values["app_packages"] = body["app_packages"]
         try:
@@ -668,6 +670,34 @@ def build_app(state: AdminState) -> Starlette:
         except ConfigError as exc:
             return _err(str(exc))
         return JSONResponse({"ok": True})
+
+    async def propose_detected(scope: str, values: dict[str, Any], range: str) -> Response:
+        """Detect's settings for one environment or a group, as a pending proposal: approved like the agent's, with
+        history and undo. Global and shared-environment settings are still written directly."""
+        kind, _, name = scope.partition(":")
+        try:
+            app = await state.app()
+            if kind == "group":
+                name = next((c.name for c in app.config.instances.values() if c.group == name), name)
+            gl = app.gl(name)
+            author_token = configuration.AUTHOR.set("admin page")
+            try:
+                result = await configuration.configure(
+                    app,
+                    action="propose_fields",
+                    instance=gl.cfg.name,
+                    settings={k: v for k, v in values.items() if k != "app_packages"},
+                    scope=kind,
+                    evidence=[{"from": "Detect on the Log fields page"}],
+                    range=range,
+                )
+            finally:
+                configuration.AUTHOR.reset(author_token)
+        except (ConfigError, ValueError, GraylogError) as exc:
+            with contextlib.suppress(Exception):
+                return _err((await state.app()).redactor.value(str(exc)))
+            return _err("Could not propose the detected settings")
+        return JSONResponse({"ok": True, "proposal": result})
 
     async def redact_preview(request: Request) -> Response:
         body = await _body(request)

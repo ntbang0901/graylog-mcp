@@ -1,12 +1,51 @@
 ---
 name: graylog-setup
-description: Explore Graylog log types and propose operation sources and operation monitors with evidence for user approval. Use when setting up the Operations breakdown or Watchlist, or updating it after logs or failure rules changed.
+description: Explore Graylog logs and propose log field settings (service, trace, latency, error queries), operation sources and operation monitors with evidence for user approval. Use when setting up log fields, the Operations breakdown or Watchlist, or updating them after logs or failure rules changed.
 ---
 
 Configure one environment through `configure`. Graylog remains read-only; proposals, approvals and monitor states
-live on the local server. Begin with `configure(action="status", instance=...)` to see active sources and pending
+live on the local server. Begin with `configure(action="status", instance=...)` to see the field settings in use
+(each with where it comes from: default, global, environment, group or instance), active sources and pending
 proposals. This tool is available only on a server that this machine alone reaches, not to clients of a remote one. Reuse an existing pending
 proposal when it covers the request.
+
+## Fields
+
+Set up the field settings first: root_cause, trace_request, `aggregate kind='errors'`, compare_periods and the
+operation sources all read them. Do this when `status` shows them coming from `default`, when a tool reports a
+missing service or trace field, or when the user asks.
+
+1. `configure(action="detect_fields", instance=..., range="24h")` returns suggestions from candidate field names,
+   each already checked, plus the current values. It is only a starting point: it finds nothing when a site names
+   its fields differently (`svc`, `x_req_id`, `elapsed`) and never writes the business, technical or change queries.
+2. Confirm each setting from the values, not the name. `describe(what="fields")` lists the fields;
+   `aggregate(kind="top", field=...)` shows what one holds. A service field has a handful of names, not one value
+   and not thousands of ids. A trace field links services: take a recent id and run `trace_request` on it; it must
+   reach a second service. A latency field is numeric; its unit (`latency_unit`, ms or s) follows the values (a
+   median of 0.2 is seconds). A status field holds HTTP codes. Exception and logger fields hold class names.
+3. Write the queries with the user. `error_query` selects error lines; `business_error_query` the requests refused
+   for a business reason (a rejected state, a domain exception), `technical_error_query` the technical failures, and
+   `change_query` deploys and restarts. Read the project's logging code when you have it (log format, MDC keys, error
+   codes). Ask the user only what the logs and code cannot answer, such as which codes are business failures.
+4. `configure(action="propose_fields", instance=..., settings={...}, evidence=[...], steps=[...])` with only the
+   keys to change; `''` or `[]` removes one at that scope so it is inherited. `scope="group"` sets it for every
+   environment of the instance's group when they all log the same way; it is checked on each of them. Allowed keys:
+   service_fields, trace_fields, version_fields, latency_fields, latency_unit, endpoint_fields, status_fields,
+   error_query, business_error_query, technical_error_query, change_query, group_fields.exception,
+   group_fields.logger, default_fields, slow_ms. Connection, redaction, timezone and auth settings are refused.
+5. Validation refuses a field these logs lack, a latency field that is not numeric, a status field without HTTP
+   codes and an invalid query. It warns about coverage under 1%, a service field with one value or 50 and more, a
+   trace id that never spans two services, a latency unit that does not fit the values, a query that matches nothing
+   or more than half of the logs, and exception or logger values that do not look like class names. Tell the user
+   each warning; most mean the setting needs another look, some are fine (no business failure yet).
+6. A masked value (`[EMAIL]`, `[REDACTED]`) in a query that `status` shows, sent back unchanged, keeps the real one;
+   a mask inside an edited query is refused.
+
+`configure(action="check")` also reports approved field settings that stopped working (`fields`: `broken` when a
+field is gone or a query is refused, `warning` when coverage collapsed or a query matches nothing); the admin
+Overview shows them too. Propose a fix the same way.
+
+## Operations
 
 **Updating approved sources.** When `status` already lists sources, change them rather than setting up again:
 
@@ -95,9 +134,10 @@ under "What the agent did"; they are redacted and cut to 200 characters each.
 
 Show the user the proposed fields, validation window, coverage, route preview and proposal id. A saved proposal
 does not affect searches. Call `configure(action="approve", id=..., instance=...)` only when the user explicitly
-approves that proposal in chat; they can also approve it on the Operation sources page. If config has changed,
-read status and propose against the current settings. `reject` discards a pending proposal. `undo` restores the
-previous file only when later edits would not be overwritten.
+approves that proposal in chat; they can also approve it on the Operation sources page (field settings on the Log
+fields page). A proposal goes stale only when the settings it changes were edited since: then read status and
+propose against the current settings. `reject` discards a pending proposal. `undo` puts back only the settings an
+approval wrote, keeping other edits, and is refused when those settings were edited since.
 
 After approving sources, propose monitors only for operation keys observed in the data: service + method +
 normalized operation (omit roles absent from the source). Use `configure(action="propose_monitor", operation=...,

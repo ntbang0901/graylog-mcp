@@ -681,8 +681,7 @@ async def root_cause(
     stream_ids = await gl.resolve_streams(streams)
     unit, secs = choose_interval(tr, max_buckets=90)
     sf = await service_field(gl)
-    names = await gl.field_names()
-    lat = next((f for f in gl.cfg.latency_fields if f in names), None)
+    lat = await gl.latency_field()
     q_err = and_queries(gl.cfg.error_query, query)
     q_all = and_queries(query)
     tz = gl.cfg.tz
@@ -693,9 +692,10 @@ async def root_cause(
     async def volume() -> tuple[AggResult, str | None]:
         if lat:
             try:
-                return await gl.histogram_by(q_all, full, stream_ids, unit, sf, 25, [COUNT, Metric("avg", lat)]), lat
+                found = await gl.histogram_by(q_all, full, stream_ids, unit, sf, 25, [COUNT, Metric("avg", lat)])
+                return found, None if lat in found.dropped else lat
             except GraylogError:
-                pass  # e.g. the latency field is a string in some indices
+                pass  # a backend without averages per bucket still has the counts
         return await gl.histogram_by(q_all, full, stream_ids, unit, sf, 25, [COUNT]), None
 
     async def graph_job() -> tuple[Graph | None, str | None]:

@@ -136,7 +136,7 @@ async def run_recorded(
     """Run ``op`` and record it; returns the result and its JSON text. With ``refused``, record the refusal
     instead of running it. Exceptions propagate unchanged: each caller turns them into its own error."""
     identity = ctx.identity()
-    from graylog_mcp.configuration import AUTHOR
+    from graylog_mcp.configuration import AUTHOR, sync
 
     author_token = AUTHOR.set(f"{identity.get('client', 'agent')} / {identity['conversation']}")
     started = time.monotonic()
@@ -151,6 +151,7 @@ async def run_recorded(
         app = get_app()
         if inspect.isawaitable(app):
             app = await app
+        sync(app)
         usage.track_start(op.name, app, kwargs, identity)
         if refused:
             status = "refused"
