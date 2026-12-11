@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-11
+
 ### Added
 - The agent sets up log fields: `configure(action="detect_fields")` starts from detect's suggestions, and
   `configure(action="propose_fields")` proposes field settings for one environment or a whole group. Each value is
