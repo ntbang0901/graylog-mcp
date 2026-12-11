@@ -362,6 +362,15 @@ def read_scope(data: dict[str, Any], scope: str) -> dict[str, Any]:
     return out
 
 
+def scope_value(data: dict[str, Any], scope: str, key: str) -> Any:
+    """One setting as written at this scope in this file, or None; also the workloads and monitors of an instance."""
+    section = _section(data, scope, create=False) or {}
+    inv = (data.get("investigation") or {}) if scope == "global" else section
+    if key.startswith("group_fields."):
+        return (inv.get("group_fields") or {}).get(key.split(".", 1)[1])
+    return (inv if scope == "global" and key in INVESTIGATION_SETTINGS else section).get(key)
+
+
 def write_scope(data: dict[str, Any], scope: str, values: dict[str, Any]) -> dict[str, Any]:
     """Set (or, for empty values, remove so they are inherited) the given settings at a scope."""
     data = copy.deepcopy(data)

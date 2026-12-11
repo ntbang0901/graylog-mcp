@@ -1,3 +1,5 @@
+import type { Proposal } from "./operations";
+
 export const SETTING_META: Record<string, readonly [string, string, string]> = {
     description: ["Description", "text", "shown to the model, e.g. Production"],
     trace_fields: [
@@ -165,3 +167,94 @@ export const SETTING_SECTIONS: [string, string, string[]][] = [
         ],
     ],
 ];
+
+// The environment whose proposals a level shows: the instance itself, or the first environment of a group, whose
+// status lists the group's proposals too. Global and shared-environment levels are written directly: none.
+export function fieldsInstance(
+    scope: string,
+    instances: { name: string; group: string | null }[],
+) {
+    const found = scope.startsWith("instance:")
+        ? instances.find((e) => e.name === scope.slice(9))
+        : scope.startsWith("group:")
+          ? instances.find((e) => e.group === scope.slice(6))
+          : undefined;
+    return found?.name || "";
+}
+// The field proposals shown at a level: at a group only the group's own; at an environment its own and its
+// group's, since both change what it uses.
+export function fieldProposals(proposals: Proposal[], scope: string) {
+    const shown = proposals.filter(
+        (p) =>
+            p.kind === "fields" &&
+            (!scope.startsWith("group:") || p.scope === scope),
+    );
+    return {
+        pending: shown.filter((p) => p.status === "pending"),
+        history: shown.filter((p) => p.status !== "pending"),
+    };
+}
+// Asks the agent to set up the field settings of one environment, or with scope "group" of every environment of
+// its group, and to propose them for approval
+export function fieldSetupPrompt(
+    instance: string,
+    scope: "instance" | "group",
+    group: string | null = null,
+) {
+    if (!instance) return "";
+    const target = JSON.stringify(instance);
+    const where =
+        scope === "group" && group
+            ? `Set up the log fields of every environment of Graylog group ${JSON.stringify(group)} using my local Graylog MCP server. Check them on environment ${target}, which belongs to it.`
+            : `Set up the log fields of Graylog environment ${target} using my local Graylog MCP server.`;
+    return [
+        where,
+        "",
+        `Start with configure(action="detect_fields", instance=${target}). It suggests settings from field names, checks each against the logs and shows the current values and where they come from. Its suggestions are only a starting point.`,
+        "Confirm each setting from the values with describe, aggregate kind='top' and trace_request on a sample id: a service field names a handful of services, a trace id reaches a second service, a latency field is numeric in the unit set, a status field holds HTTP codes. Read this project's logging code when you have it (log format, MDC keys, error codes). Ask me only what the logs and code cannot answer, such as which errors are business failures.",
+        "",
+        `Propose with configure(action="propose_fields", instance=${target}, settings={only the keys to change}, scope="${scope}", evidence=[...], steps=[...]). "" or [] removes a setting at this scope so it is inherited. In evidence send one {setting, reason} per setting with what confirmed it and redacted samples. In steps send the read-only calls that led here as {tool, arguments, result} with one short line each. Then show me the validation results, every warning and the proposal ID.`,
+        ...(scope === "instance" && group
+            ? [
+                  `Use scope="group" instead only if I confirm that every environment of group ${JSON.stringify(group)} logs the same way.`,
+              ]
+            : []),
+        "Never approve without my explicit yes. I can also review and approve the proposal on the Log fields page. Never write to Graylog.",
+    ].join("\n");
+}
+export interface DetectApplyAnswer {
+    ok?: boolean;
+    // Present when the level is an environment or a group: the settings wait for approval
+    proposal?: { id: string; status: string };
+}
+// What Apply on Detect sends: the suggestions the reader kept, and the window they were read from, over which the
+// server checks a proposal again
+export function detectApplyBody(
+    detection: { suggested?: Record<string, unknown>; app_packages?: string[] },
+    selected: Set<string>,
+    scope: string,
+    range: string,
+) {
+    return {
+        suggested: Object.fromEntries(
+            Object.entries(detection.suggested || {}).filter(([k]) =>
+                selected.has(k),
+            ),
+        ),
+        scope,
+        app_packages: selected.has("__app_packages")
+            ? detection.app_packages || []
+            : [],
+        range,
+    };
+}
+// Applied directly, or saved as a proposal: then nothing has changed yet and the page must not say it has
+export function detectApplied(answer: DetectApplyAnswer, where: string) {
+    const proposal = answer.proposal?.id || "";
+    return {
+        proposal,
+        message: proposal
+            ? "Proposed: waiting for approval"
+            : `Applied to ${where}`,
+    };
+}

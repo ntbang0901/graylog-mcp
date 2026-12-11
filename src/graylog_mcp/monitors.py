@@ -205,6 +205,8 @@ async def evaluate(s: Scope, monitor: Monitor) -> dict[str, Any]:
                 bad=bad,
                 baseline_count=baseline_count,
             )
+            if kind == "p95" and value is None:
+                note = note or agg.note
         checks.append({"rule": text, "value": value, "breached": breached, "note": note})
     return {
         "operation": monitor.operation,

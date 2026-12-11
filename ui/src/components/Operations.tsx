@@ -7,7 +7,6 @@ import {
     instances,
     label,
     navigate,
-    confirmBox,
     confirmation,
     dirty,
     toast,
@@ -16,18 +15,10 @@ import {
 } from "../store";
 import {
     type OperationAnswer,
-    type OperationStatus,
-    type Proposal,
     type Source,
-    type SourceCard,
     approveBlocker,
     approveShortcut,
-    sourceStatusLabel,
-    type MonitorCard,
-    proposalView,
     pendingBanner,
-    agentSteps,
-    agentSummary,
     operationInstance,
     operationSetupPrompt,
     operationUpdatePrompt,
@@ -37,7 +28,6 @@ import {
     pickOperation,
     operationStatuses,
     loadOperationStatus,
-    loadConfigPreview,
     configureOperation,
     operationsRefresh,
     type MonitorProposal,
@@ -72,10 +62,16 @@ import {
     Skeleton,
     HeavyGate,
     modKey,
-    num,
     timeAgo,
 } from "./UI";
 import { MethodText } from "./MethodText";
+import { AgentPrompt } from "./AgentPrompt";
+import {
+    AgentReason,
+    ConfigPreview,
+    ProposalCard,
+    decideProposal,
+} from "./ProposalCard";
 
 const MAX_OPERATIONS = 100; // the server's own cap on a breakdown
 
@@ -144,9 +140,6 @@ function OperationSetup({
     const prompt = update
         ? operationUpdatePrompt(instance, range)
         : operationSetupPrompt(instance, service, range);
-    const field = useRef<HTMLTextAreaElement>(null);
-    const [copyError, setCopyError] = useState("");
-    useEffect(() => setCopyError(""), [prompt]);
     return (
         <div class={bare ? "op-setup" : "card op-empty op-setup"}>
             <h2 id={titleId}>
@@ -159,50 +152,17 @@ function OperationSetup({
                     ? "It will check the approved sources against the logs, ask what changed and propose only that for you to review."
                     : "It will explore the logs and propose sources for you to review."}
             </p>
-            <label class="op-prompt">
-                Prompt for your agent{instance ? ` · ${instance}` : ""}
-                <textarea
-                    ref={field}
-                    class="mono"
-                    rows={8}
-                    readOnly
-                    spellcheck={false}
-                    value={prompt}
-                    placeholder="Choose an environment to create its prompt."
-                />
-            </label>
-            {copyError && (
-                <p role="alert" class="bad-text">
-                    {copyError}
-                </p>
-            )}
-            <div class="actions op-setup-actions">
-                <AsyncButton
-                    class="btn primary"
-                    disabled={!instance}
-                    run={async () => {
-                        try {
-                            await navigator.clipboard.writeText(prompt);
-                            setCopyError("");
-                            toast(
-                                "Prompt copied. Paste it into your agent chat.",
-                            );
-                        } catch {
-                            setCopyError(
-                                "Clipboard is unavailable. Select and copy the prompt above.",
-                            );
-                            field.current?.focus();
-                            field.current?.select();
-                        }
-                    }}
-                >
-                    Copy {update ? "update" : "setup"} prompt
-                </AsyncButton>
+            <AgentPrompt
+                prompt={prompt}
+                label={`Prompt for your agent${instance ? ` · ${instance}` : ""}`}
+                copy={`Copy ${update ? "update" : "setup"} prompt`}
+                placeholder="Choose an environment to create its prompt."
+            >
                 <button class="btn" onClick={() => navigate("connect")}>
                     Connect an agent
                 </button>
                 {children}
-            </div>
+            </AgentPrompt>
             <p class="muted small">
                 Paste the prompt, then return to Operation sources to review the
                 proposal. Changes take effect after you approve them.
@@ -566,395 +526,6 @@ function SourceDetails({ source }: { source: Source }) {
         </div>
     );
 }
-// What the agent read before it proposed; open while the proposal waits for a decision.
-function AgentSteps({ p }: { p: Proposal }) {
-    const steps = agentSteps(p);
-    if (!steps.length) return null;
-    return (
-        <details class="op-steps" open={p.status === "pending"}>
-            <summary>
-                <b>What the agent did</b> ·{" "}
-                {agentSummary(steps.length, p.author, timeAgo(p.created))}
-            </summary>
-            {steps.map((s, i) => (
-                <div key={i}>
-                    <span class="op-tool">{s.tool}</span>({s.arguments}){" "}
-                    <span class="muted">→ {s.result}</span>
-                </div>
-            ))}
-        </details>
-    );
-}
-function RawEvidence({ text }: { text: string }) {
-    return text ? (
-        <details class="op-raw">
-            <summary class="small muted">Raw evidence</summary>
-            <pre class="op-json">{text}</pre>
-        </details>
-    ) : null;
-}
-// Loaded when opened, so a pending proposal is rendered only for a reader who asks; a failed load is tried again the
-// next time it is opened. Keyed on the proposal where it is used: another proposal starts again.
-function ConfigPreview({
-    instance,
-    id,
-    list,
-}: {
-    instance: string;
-    id: string;
-    list: "sources" | "monitors";
-}) {
-    const [text, setText] = useState("");
-    const [error, setError] = useState("");
-    const [loading, setLoading] = useState(false);
-    const open = (event: Event) => {
-        if (
-            text ||
-            loading ||
-            !(event.currentTarget as HTMLDetailsElement).open
-        )
-            return;
-        setLoading(true);
-        setError("");
-        loadConfigPreview(instance, id)
-            .then(setText, (e) => setError(errorText(e)))
-            .finally(() => setLoading(false));
-    };
-    return (
-        <details class="op-raw" onToggle={open}>
-            <summary class="small muted">What approval writes</summary>
-            {error ? (
-                <p class="op-need small">
-                    {error} Close and open this block to try again.
-                </p>
-            ) : (
-                <>
-                    <pre class="op-json">{text || "Loading…"}</pre>
-                    <p class="small muted">
-                        Replaces the {list} list in config.toml; other settings
-                        and comments stay as they are.
-                    </p>
-                </>
-            )}
-        </details>
-    );
-}
-function AgentReason({ text }: { text: string }) {
-    return text ? (
-        <p class="op-why">
-            <span class="mono small muted">agent:</span> {text}
-        </p>
-    ) : null;
-}
-function ChangeBadge({ change }: { change: "new" | "changed" | "" }) {
-    return change ? <span class="badge info">{change}</span> : null;
-}
-function ProposedSource({ card }: { card: SourceCard }) {
-    const { source } = card;
-    return (
-        <section class="op-scard">
-            <div class="op-hd">
-                <h3>{source.name}</h3>
-                <span class="badge">{source.kind}</span>
-                {card.status !== "ready" && (
-                    <span class="badge warn">
-                        {sourceStatusLabel(card.status)}
-                    </span>
-                )}
-                <ChangeBadge change={card.change} />
-            </div>
-            <p class="mono small op-route muted">{source.query}</p>
-            <AgentReason text={card.reason} />
-            {(card.status === "partial" || card.status === "unverified") && (
-                <p class="small warn-text">{card.note}</p>
-            )}
-            <p class="op-samples">
-                {card.messages !== null && (
-                    <>
-                        <b>{num(card.messages)}</b> messages
-                    </>
-                )}
-                {card.coverage && (
-                    <>
-                        {card.messages !== null && " · "}coverage{" "}
-                        <b>{card.coverage}</b>
-                    </>
-                )}
-                {card.samples.length > 0 && " · samples "}
-                {card.samples.map((s, i) => (
-                    <span key={i}>
-                        {i > 0 && " · "}
-                        <b>{s}</b>
-                    </span>
-                ))}
-            </p>
-            {card.status === "needs_extractor" && (
-                <div class="op-need">
-                    <p>
-                        No field holds the operation: it is only in the message
-                        text. graylog-mcp never writes to Graylog, so ask
-                        whoever runs Graylog for an extractor or pipeline rule
-                        that sets a field for it, for example{" "}
-                        {card.extractorFields.map((f, i) => (
-                            <span key={f}>
-                                {i > 0 && ", "}
-                                <code>{f}</code>
-                            </span>
-                        ))}{" "}
-                        (suggested names; they choose the real ones). The agent
-                        then proposes the source again, mapping whatever field
-                        name they set. Until then it blocks approving this
-                        proposal.
-                    </p>
-                    {card.preview.map((r, i) => (
-                        <p class="mono small muted" key={i}>
-                            {r.raw}
-                        </p>
-                    ))}
-                </div>
-            )}
-            <dl class="op-fields">
-                {card.roles.map((r) => (
-                    <div key={r.role}>
-                        <dt>{r.role}</dt>
-                        <dd class="mono">
-                            {r.field}
-                            {r.unit && ` (${r.unit})`}
-                            {r.pct !== null && (
-                                <span class="muted"> · {r.pct}%</span>
-                            )}
-                        </dd>
-                    </div>
-                ))}
-            </dl>
-            {source.normalize && (
-                <div class="op-norm">
-                    <div class="small muted">
-                        Route normalization · URLs and IDs grouped into route
-                        templates
-                    </div>
-                    {card.preview.map((r, i) => (
-                        <div class="op-norm-row" key={i}>
-                            <span class="raw">{r.raw}</span>
-                            <span class="muted">→</span>
-                            <span class="tpl">{r.operation}</span>
-                        </div>
-                    ))}
-                </div>
-            )}
-            {card.failures.length > 0 && (
-                <div class="op-norm">
-                    <div class="small muted">
-                        Failures · what err % and the error rules count here
-                    </div>
-                    {card.failures.map((f) => (
-                        <div class="op-failure" key={f.name}>
-                            <span class="badge">{f.name}</span>
-                            <span class="mono small">{f.query}</span>
-                            {f.count !== null && (
-                                <span class="small muted">
-                                    {f.count
-                                        ? `${num(f.count)} lines`
-                                        : "matched nothing yet"}
-                                </span>
-                            )}
-                            {f.sample && (
-                                <p class="mono small muted">{f.sample}</p>
-                            )}
-                        </div>
-                    ))}
-                </div>
-            )}
-            {card.links.length > 0 && (
-                <div class="op-norm">
-                    <div class="small muted">
-                        Links · what the Path block of an operation follows
-                    </div>
-                    {card.links.map((l) => (
-                        <div class="op-failure" key={`${l.to} ${l.by}`}>
-                            <span class="badge">{l.by}</span>
-                            <span class="mono small">calls {l.to}</span>
-                            {l.fields && (
-                                <span class="mono small muted">{l.fields}</span>
-                            )}
-                            {l.found && (
-                                <span class="small muted">{l.found}</span>
-                            )}
-                        </div>
-                    ))}
-                </div>
-            )}
-            <RawEvidence text={card.raw} />
-        </section>
-    );
-}
-function ProposedMonitor({ card }: { card: MonitorCard }) {
-    const { monitor } = card;
-    return (
-        <section class="op-scard">
-            <div class="op-hd">
-                <h3 class="mono">
-                    <MethodText text={monitor.operation} />
-                </h3>
-                <ChangeBadge change={card.change} />
-            </div>
-            <p class="small muted">
-                Source <span class="mono">{monitor.source || "any"}</span>
-            </p>
-            <AgentReason text={card.reason} />
-            <div class="op-rules">
-                {monitor.rules.map((r) => (
-                    <span key={r} class="op-rule">
-                        {r}
-                    </span>
-                ))}
-                <span class="op-rule">for {monitor.for}</span>
-                <span class="op-rule">baseline {monitor.baseline}</span>
-            </div>
-        </section>
-    );
-}
-async function decideProposal(
-    instance: string,
-    p: Proposal,
-    action: string,
-    replaces = 0,
-) {
-    if (
-        action === "approve" &&
-        !(await confirmBox(
-            "Approve this proposal?",
-            "The proposed settings will replace the active settings shown below. The previous config is kept for undo." +
-                (replaces
-                    ? ` ${replaces} other pending ${replaces === 1 ? "proposal holds" : "proposals hold"} the whole list too and can no longer be approved afterwards; reject ${replaces === 1 ? "it" : "them"} if not needed.`
-                    : ""),
-            "Approve",
-            false,
-        ))
-    )
-        return;
-    if (
-        action === "undo" &&
-        !(await confirmBox(
-            "Undo this approval?",
-            "The settings it replaced become the active settings again.",
-            "Undo",
-            false,
-        ))
-    )
-        return;
-    await configureOperation(instance, { action, id: p.id });
-    toast(
-        action === "undo"
-            ? "Previous configuration restored"
-            : `Proposal ${action === "approve" ? "approved" : "rejected"}`,
-    );
-}
-function ProposalCard({
-    p,
-    instance,
-    data,
-}: {
-    p: Proposal;
-    instance: string;
-    data: OperationStatus;
-}) {
-    const view = proposalView(p, data);
-    const decide = (action: string) => decideProposal(instance, p, action);
-    const blocker = approveBlocker(p);
-    return (
-        <article class="card op-proposal">
-            <div class="card-head">
-                <h3>
-                    {p.kind === "workloads" ? "Operation sources" : "Watchlist"}
-                </h3>
-                <span class={`badge ${p.status === "pending" ? "warn" : ""}`}>
-                    {p.status}
-                </span>
-                <span class="spacer" />
-                <span class="muted small">
-                    {p.author} · {timeAgo(p.created)}
-                </span>
-            </div>
-            <AgentSteps p={p} />
-            <details open={p.status === "pending"}>
-                <summary>Review proposed settings and evidence</summary>
-                <AgentReason text={view.reason} />
-                {view.range && (
-                    <p class="small muted">Validated over {view.range}</p>
-                )}
-                <div class="op-cards">
-                    {view.sources.map((c) => (
-                        <ProposedSource key={c.source.name} card={c} />
-                    ))}
-                    {view.monitors.map((c) => (
-                        <ProposedMonitor
-                            key={`${c.monitor.operation}\n${c.monitor.source}`}
-                            card={c}
-                        />
-                    ))}
-                </div>
-                {!p.payload.length && (
-                    <p>
-                        This proposal removes every{" "}
-                        {p.kind === "workloads" ? "source" : "monitor"}.
-                    </p>
-                )}
-                {(view.removedSources.length > 0 ||
-                    view.removedMonitors.length > 0) && (
-                    <p class="op-need">
-                        Approving removes{" "}
-                        {[
-                            ...view.removedSources.map((s) => s.name),
-                            ...view.removedMonitors.map((m) => m.operation),
-                        ].join(", ")}
-                        , which{" "}
-                        {view.removedSources.length +
-                            view.removedMonitors.length ===
-                        1
-                            ? "is"
-                            : "are"}{" "}
-                        active now and not in this proposal.
-                    </p>
-                )}
-                {/* The server renders nothing for a proposal that cannot be approved; the blocker says why */}
-                {p.status === "pending" && !blocker && (
-                    <ConfigPreview
-                        key={`${instance}/${p.id}`}
-                        instance={instance}
-                        id={p.id}
-                        list="sources"
-                    />
-                )}
-                <RawEvidence text={view.raw} />
-            </details>
-            {blocker && p.status === "pending" && (
-                <p class="op-need">Approve is off: {blocker}</p>
-            )}
-            <div class="actions">
-                {p.status === "pending" && (
-                    <>
-                        <AsyncButton
-                            class="btn primary"
-                            disabled={!!blocker || !data.writable}
-                            title={blocker || undefined}
-                            run={() => decide("approve")}
-                        >
-                            Approve
-                        </AsyncButton>
-                        <AsyncButton run={() => decide("reject")}>
-                            Reject
-                        </AsyncButton>
-                    </>
-                )}
-                {p.undoable && (
-                    <AsyncButton run={() => decide("undo")}>Undo</AsyncButton>
-                )}
-                <span class="mono muted small">{p.id}</span>
-            </div>
-        </article>
-    );
-}
 export function OperationSources() {
     const instance = operationInstance();
     const error = useStatus("sources", instance),
@@ -1307,7 +878,7 @@ function ProposedMonitors({
                         key={`${instance}/${proposal.id}`}
                         instance={instance}
                         id={proposal.id}
-                        list="monitors"
+                        kind="monitors"
                     />
                     <div class="actions">
                         <AsyncButton

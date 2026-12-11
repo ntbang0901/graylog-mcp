@@ -4,6 +4,7 @@ import { currentEnv, instances, navigate } from "./store";
 import { pathOf, registerScreen, setAddress } from "./router";
 import type { LogsView } from "./scripts/types";
 import { windowMinutes } from "./heavy";
+import { SETTING_META } from "./fields";
 
 // The log lines of one operation over the window its figures cover. The failure switch reads the source's own
 // failure rule, the one its error count used, never the instance's error level: a gateway logs every status at info.
@@ -129,7 +130,10 @@ export interface Proposal {
     status: string;
     // Approved, and the config is still as that approval left it
     undoable?: boolean;
-    payload: Source[] | Monitor[];
+    // "instance:<name>" or "group:<g>"; absent from servers that predate group proposals
+    scope?: string;
+    // Field settings: {setting: value}, where "" or [] removes the setting at the scope so it is inherited
+    payload: Source[] | Monitor[] | Record<string, unknown>;
     evidence: unknown;
     // The read-only calls the agent made before proposing; absent from servers that predate it
     steps?: unknown;
@@ -153,8 +157,16 @@ export interface MonitorState {
         since?: number | null;
     }[];
 }
+// A field setting the instance uses and the layer it comes from: instance, group, environment, global, default, or
+// loaded when the server runs without a config file
+export interface FieldInUse {
+    value: unknown;
+    from: string;
+}
 export interface OperationStatus {
     instance: string;
+    // Absent from servers that predate field proposals
+    fields?: Record<string, FieldInUse>;
     workloads: Source[];
     monitors: Monitor[];
     proposals: Proposal[];
@@ -247,7 +259,7 @@ export interface OperationAnswer {
         rows: OperationRow[];
         more: boolean;
         raw_values_capped?: boolean;
-        note?: string;
+        note?: string | null;
         trend?: TrendMeta;
         // Function answers only: the operation's own requests and p95 (null when it was not found in any source)
         parent?: {
@@ -489,6 +501,8 @@ const isEntry = (v: unknown): v is Entry =>
     typeof v === "object" && v !== null && !Array.isArray(v);
 const isScalar = (v: unknown): v is string | number =>
     typeof v === "string" || typeof v === "number";
+const strings = (v: unknown) =>
+    Array.isArray(v) ? v.filter((s): s is string => typeof s === "string") : [];
 const REASON_KEYS = ["reason", "why", "summary", "note"];
 export interface SourceRole {
     role: string;
@@ -534,9 +548,38 @@ export interface MonitorCard {
     change: "new" | "changed" | "";
     reason: string;
 }
+// One environment's check of a proposed field setting, as validation ran it on that environment's logs
+export interface FieldCheck {
+    instance: string;
+    status: "ready" | "warning" | "unchecked" | "refused";
+    // What the environment would use after approval: the inherited value when the proposal removes the setting
+    value: string;
+    coverage: { field: string; pct: number }[];
+    // "field: a, b, c" per field, redacted by the server
+    samples: string[];
+    // Distinct values, medians, query matches and sampled trace ids, in words
+    facts: string[];
+    warnings: string[];
+    problems: string[];
+    // Why it was not checked, or how an empty query is read
+    note: string;
+}
+export interface FieldCard {
+    setting: string;
+    label: string;
+    current: string;
+    // Where the current value comes from; "" when the server did not say
+    from: string;
+    proposed: string;
+    // "" or []: the setting is removed at the proposal's scope and inherited
+    removes: boolean;
+    reason: string;
+    checks: FieldCheck[];
+}
 export interface ProposalView {
     sources: SourceCard[];
     monitors: MonitorCard[];
+    fields: FieldCard[];
     removedSources: Source[];
     removedMonitors: Monitor[];
     reason: string;
@@ -652,10 +695,29 @@ export function sourceStatusLabel(status: SourceStatus) {
 // Why Approve is disabled for a proposal: "" when nothing blocks it. The server refuses it as well.
 // A proposal holds the whole source list, so one source that needs an extractor blocks all of it.
 export function approveBlocker(p: Proposal) {
-    if (p.kind !== "workloads" || !isEntry(p.evidence)) return "";
+    if (!isEntry(p.evidence)) return "";
     const validation = Array.isArray(p.evidence.validation)
         ? p.evidence.validation
         : [];
+    if (p.kind === "fields") {
+        // The server refuses such a proposal when it is made; one stored by an older server is held back here
+        const problems = validation.flatMap((v) =>
+            isEntry(v) && Array.isArray(v.settings)
+                ? v.settings.flatMap((s) =>
+                      isEntry(s)
+                          ? strings(s.problems).map(
+                                (problem) =>
+                                    `${String(v.instance)} ${String(s.setting)}: ${problem}`,
+                            )
+                          : [],
+                  )
+                : [],
+        );
+        return problems.length
+            ? `validation found problems: ${problems.join("; ")}. Propose again with values these logs carry.`
+            : "";
+    }
+    if (p.kind !== "workloads") return "";
     const names = validation.flatMap((v) =>
         isEntry(v) &&
         v.status === "needs_extractor" &&
@@ -730,22 +792,185 @@ function sourceCard(
         raw: rawEvidenceText(rest),
     };
 }
+// A setting's value as a card shows it: a list joined by commas, "" when not set
+export function settingText(value: unknown): string {
+    if (Array.isArray(value)) return value.map(settingText).join(", ");
+    if (value === null || value === undefined) return "";
+    return typeof value === "object" ? JSON.stringify(value) : String(value);
+}
+// As the server reads a field proposal: an empty value removes the setting at the scope
+const removesSetting = (value: unknown) =>
+    value === null ||
+    value === undefined ||
+    value === "" ||
+    (Array.isArray(value) && !value.length);
+const FIELD_STATES: FieldCheck["status"][] = [
+    "ready",
+    "warning",
+    "unchecked",
+    "refused",
+];
+function fieldCheck(instance: string, result: Entry): FieldCheck {
+    const problems = strings(result.problems),
+        warnings = strings(result.warnings);
+    const status = FIELD_STATES.find((s) => s === result.status);
+    const facts: string[] = [];
+    if (isScalar(result.distinct_values))
+        facts.push(`${result.distinct_values} distinct values`);
+    if (isEntry(result.median))
+        for (const [field, median] of Object.entries(result.median))
+            if (typeof median === "number")
+                facts.push(`median of ${field} ${median}`);
+    if (typeof result.matches === "number")
+        facts.push(
+            `matches ${result.matches} lines` +
+                (typeof result.matches_pct === "number"
+                    ? ` (${result.matches_pct}%)`
+                    : ""),
+        );
+    if (
+        typeof result.sampled_ids === "number" &&
+        typeof result.ids_across_services === "number"
+    )
+        facts.push(
+            `${result.ids_across_services} of ${result.sampled_ids} sampled ids reach a second service`,
+        );
+    return {
+        instance,
+        // Derived as the server's verdict when a server leaves it out
+        status:
+            status ??
+            (problems.length
+                ? "refused"
+                : "unchecked" in result
+                  ? "unchecked"
+                  : warnings.length
+                    ? "warning"
+                    : "ready"),
+        value: settingText(result.value),
+        coverage: Array.isArray(result.fields)
+            ? result.fields.flatMap((f) =>
+                  isEntry(f) &&
+                  typeof f.field === "string" &&
+                  typeof f.coverage_pct === "number"
+                      ? [{ field: f.field, pct: f.coverage_pct }]
+                      : [],
+              )
+            : [],
+        samples: isEntry(result.samples)
+            ? Object.entries(result.samples).flatMap(([field, values]) =>
+                  Array.isArray(values) && values.length
+                      ? [`${field}: ${values.map(settingText).join(", ")}`]
+                      : [],
+              )
+            : [],
+        facts,
+        warnings,
+        problems,
+        note:
+            typeof result.unchecked === "string"
+                ? result.unchecked
+                : typeof result.note === "string"
+                  ? result.note
+                  : "",
+    };
+}
+// One card per proposed field setting: its value now and where it comes from, what the proposal sets, the agent's
+// reason for it (an evidence entry naming the setting) and how it checked on each environment the scope covers.
+function fieldsView(
+    p: Proposal,
+    fields: Record<string, FieldInUse>,
+    view: ProposalView,
+) {
+    const payload = isEntry(p.payload) ? p.payload : {};
+    const ev: Entry = isEntry(p.evidence) ? { ...p.evidence } : {};
+    const validation = Array.isArray(ev.validation) ? ev.validation : [];
+    if (typeof ev.range === "string") view.range = ev.range;
+    const authored = ev.author_evidence;
+    for (const key of ["author_evidence", "validation", "range"])
+        delete ev[key];
+    const left: unknown[] = [];
+    const reasons = new Map<string, string>();
+    for (const item of Array.isArray(authored)
+        ? authored
+        : authored
+          ? [authored]
+          : []) {
+        const setting =
+            isEntry(item) && typeof item.setting === "string"
+                ? item.setting
+                : "";
+        // An entry about a setting the proposal does not hold is not its reason
+        if (!isEntry(item) || (setting && !Object.hasOwn(payload, setting))) {
+            left.push(item);
+            continue;
+        }
+        const rest = { ...item };
+        if (setting) {
+            delete rest.setting;
+            reasons.set(setting, takeReason(rest));
+        } else if (!view.reason) view.reason = takeReason(rest);
+        if (Object.keys(rest).length) left.push(rest);
+    }
+    view.fields = Object.entries(payload).map(([setting, value]) => ({
+        setting,
+        label: SETTING_META[setting]?.[0] || setting,
+        current: settingText(fields[setting]?.value),
+        from: fields[setting]?.from || "",
+        proposed: settingText(value),
+        removes: removesSetting(value),
+        reason: reasons.get(setting) || "",
+        checks: validation.flatMap((v) => {
+            if (!isEntry(v)) return [];
+            const instance = String(v.instance ?? "");
+            if (typeof v.unchecked === "string")
+                return [fieldCheck(instance, { unchecked: v.unchecked })];
+            const found = Array.isArray(v.settings)
+                ? v.settings.find((s) => isEntry(s) && s.setting === setting)
+                : undefined;
+            return isEntry(found) ? [fieldCheck(instance, found)] : [];
+        }),
+    }));
+    if (left.length) ev.author_evidence = left;
+    view.raw = rawEvidenceText(ev);
+    return view;
+}
+// What a proposal is about, as its card is titled
+export function proposalTitle(kind: string) {
+    return kind === "workloads"
+        ? "Operation sources"
+        : kind === "fields"
+          ? "Log fields"
+          : "Watchlist";
+}
+// Which environments approving a proposal changes
+export function proposalScopeText(p: Proposal) {
+    return p.scope?.startsWith("group:")
+        ? `all environments of group ${p.scope.slice(6)}`
+        : "this environment";
+}
 // What a reviewer needs from a proposal: one card per item, what it adds or changes against the
 // active list, what approval removes, and whatever evidence the cards do not know.
 export function proposalView(
     p: Proposal,
-    active: { workloads: Source[]; monitors: Monitor[] },
+    active: {
+        workloads: Source[];
+        monitors: Monitor[];
+        fields?: Record<string, FieldInUse>;
+    },
 ): ProposalView {
     const pending = p.status === "pending";
     const view: ProposalView = {
         sources: [],
         monitors: [],
+        fields: [],
         removedSources: [],
         removedMonitors: [],
         reason: "",
         range: "",
         raw: "",
     };
+    if (p.kind === "fields") return fieldsView(p, active.fields ?? {}, view);
     if (p.kind === "workloads") {
         const sources = p.payload as Source[];
         const ev: Entry = isEntry(p.evidence) ? { ...p.evidence } : {};

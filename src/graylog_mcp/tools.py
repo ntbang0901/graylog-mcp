@@ -112,6 +112,7 @@ class App:
     redactor: Redactor
     focus_cache: dict[str, FocusScope | None] = field(default_factory=dict)
     providers: Providers = field(default_factory=lambda: Providers([]))  # whom ask may ask; none: its rules alone
+    config_stamp: tuple[int, int] | None = None  # (mtime_ns, size) of the config file when last taken up
 
     @classmethod
     def create(

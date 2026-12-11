@@ -15,6 +15,7 @@ from typing import Any
 
 from graylog_mcp.backends import Graylog
 from graylog_mcp.backends.base import COUNT, AggResult, MessageQuery, Metric
+from graylog_mcp.config import resolve_latency_unit
 from graylog_mcp.timerange import TimeRange, choose_interval, floor_to, parse_graylog_ts, resolve_range
 from graylog_mcp.tools import App, ToolInputError, and_queries, error_queries, escape_field, phrase
 
@@ -31,7 +32,16 @@ _gates: weakref.WeakKeyDictionary[Graylog, asyncio.Semaphore] = weakref.WeakKeyD
 class Scope:
     """The instance, query, streams and window of one explorer request, and the fields found in its logs."""
 
-    def __init__(self, app: App, gl: Graylog, query: str, streams: tuple[str, ...], tr: TimeRange, names: set[str]):
+    def __init__(
+        self,
+        app: App,
+        gl: Graylog,
+        query: str,
+        streams: tuple[str, ...],
+        tr: TimeRange,
+        names: set[str],
+        latency: str | None,
+    ):
         self.app, self.gl, self.query, self.streams, self.tr = app, gl, query or "*", streams, tr
         cfg = gl.cfg
 
@@ -41,12 +51,10 @@ class Scope:
         self.service = first(cfg.service_fields)
         self.endpoint = first(cfg.endpoint_fields)
         self.status = first(cfg.status_fields)
-        self.latency = first(cfg.latency_fields)
+        self.latency = latency
         self.trace = first(cfg.trace_fields)
         self.business, self.technical = error_queries(cfg, self.status)
-        unit = cfg.latency_unit
-        if unit == "auto":
-            unit = "s" if self.latency == "request_time" or (self.latency or "").endswith("_seconds") else "ms"
+        unit = resolve_latency_unit(cfg.latency_unit, self.latency)
         self.latency_scale = 1000 if unit == "s" else 1  # values are shown in ms
 
     def where(self, *clauses: str | None) -> str:
@@ -82,7 +90,7 @@ async def open_scope(
     except ValueError as exc:
         raise ToolInputError(str(exc)) from None
     stream_ids = await gl.resolve_streams([s for s in (streams or "").split(",") if s.strip()])
-    return Scope(app, gl, (query or "").strip(), stream_ids, tr, await gl.field_names())
+    return Scope(app, gl, (query or "").strip(), stream_ids, tr, await gl.field_names(), await gl.latency_field())
 
 
 def gate(gl: Graylog) -> asyncio.Semaphore:
@@ -303,11 +311,13 @@ async def _endpoints(s: Scope, top: int) -> dict[str, Any] | None:
     rows, without = busiest.split_missing()
     more, rows = len(rows) > top, rows[:top]
     if not rows:
-        return {"rows": [], "more": False, "without_field": without}
+        return {"rows": [], "more": False, "without_field": without, "note": busiest.note}
+    # a latency stored as text has no percentiles, and a range over text compares strings: no slow counts either
+    latency = s.latency if s.latency not in busiest.dropped else None
     # the errors and slow calls of these APIs exactly: a top N of errors alone could name other APIs
     names = [r.keys[0] for r in rows]
     shown = any_of(s.endpoint, names)
-    slow = [(t, f"{escape_field(s.latency)}:>={t / s.latency_scale:g}") for t in s.gl.cfg.slow_ms] if s.latency else []
+    slow = [(t, f"{escape_field(latency)}:>={t / s.latency_scale:g}") for t in s.gl.cfg.slow_ms] if latency else []
     queries = [s.business, s.technical, *(clause for _, clause in slow)]
     found = await grouped_counts(s, s.where(shown), [s.endpoint], len(names), queries)
     business, technical, *slow_counts = [{k[0]: n for k, n in (counts or {}).items()} for counts in found]
@@ -330,7 +340,13 @@ async def _endpoints(s: Scope, top: int) -> dict[str, Any] | None:
             }
             item["slow"] = {str(t): counts.get(key, 0) for (t, _), counts in zip(slow, slow_counts, strict=True)}
         out.append(item)
-    return {"rows": out, "more": more, "covered": sum(i["count"] for i in out), "without_field": without}
+    return {
+        "rows": out,
+        "more": more,
+        "covered": sum(i["count"] for i in out),
+        "without_field": without,
+        "note": busiest.note,
+    }
 
 
 def _scaled(value: Any, scale: int) -> float | None:

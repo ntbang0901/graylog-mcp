@@ -6,7 +6,7 @@ from datetime import timedelta
 
 import pytest
 
-from graylog_mcp.backends.base import COUNT, Metric, normalize_value
+from graylog_mcp.backends.base import COUNT, Metric, is_number_type, normalize_value
 from graylog_mcp.backends.views import build_pivot
 from graylog_mcp.timerange import TimeRange
 from tests.conftest import VERSIONS
@@ -111,3 +111,47 @@ async def test_a_histogram_split_by_a_field_list_keys_its_rows_by_bucket_then_ea
     assert all(len(r.keys) == 3 for r in result.rows)
     single = await app.gl(None).histogram_by("source:acme-api", _window(fake), (), "1h", "endpoint", 10, [COUNT])
     assert all(len(r.keys) == 2 for r in single.rows)
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+async def test_a_field_the_field_list_calls_text_loses_its_value_metrics_before_any_search(make_app, version):
+    app, fake = make_app(version)
+    for i in range(3):
+        _add(fake, seconds_ago=60 + i, source="acme-api", endpoint="/pay", took_ms=f"{100 * (i + 1)} ms")
+    result = await app.gl(None).aggregate("source:acme-api", _window(fake), (), ["endpoint"], 10, [COUNT, P50, P95])
+    assert result.dropped == ("took_ms",) and "'took_ms' is stored as text" in (result.note or "")
+    assert result.rows[0].values == {"count()": 3}
+    assert not any(b"took_ms" in r.content for r in fake.requests if r.method == "POST")
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+async def test_a_field_one_index_maps_as_text_is_left_out_when_the_search_refuses_it(make_app, version):
+    app, fake = make_app(version)
+    _seed(fake)
+    _add(fake, seconds_ago=1200, source="acme-api", endpoint="/pay", took_ms="slow")  # an older index: keyword
+    gl = app.gl(None)
+    assert (await gl.field_types())["took_ms"] == "long"  # the field list reports the newest index
+    result = await gl.aggregate("source:acme-api", _window(fake), (), ["endpoint"], 10, [COUNT, P50, NEWEST])
+    assert result.dropped == ("took_ms",)
+    rows = {r.keys[0]: r.values for r in result.rows}
+    assert rows["/pay"]["count()"] == 11 and "percentile(took_ms,50)" not in rows["/pay"]
+    assert rows["/pay"]["max(timestamp)"]  # metrics over other fields are kept
+    by_bucket = await gl.histogram("source:acme-api", _window(fake), (), "1h", [COUNT, P95])
+    assert by_bucket.dropped == ("took_ms",) and sum(r.values["count()"] for r in by_bucket.rows) == 15
+
+
+@pytest.mark.parametrize("version", VERSIONS)
+async def test_numeric_fields_keep_their_metrics_and_report_nothing_dropped(make_app, version):
+    app, fake = make_app(version)
+    _seed(fake)
+    result = await app.gl(None).aggregate("source:acme-api", _window(fake), (), ["endpoint"], 10, [COUNT, P50])
+    assert result.dropped == () and result.note is None
+
+
+@pytest.mark.parametrize(
+    ("kind", "number"),
+    [("long", True), (None, True), ("string", False), ("date", False),
+     ("compound(long,double)", True), ("compound(long,string)", False)],
+)  # fmt: skip
+def test_a_field_type_is_a_number_only_when_every_index_maps_it_as_one(kind, number):
+    assert is_number_type(kind) is number

@@ -7,6 +7,7 @@ import json
 import logging
 import sqlite3
 import time
+import tomllib
 import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -16,9 +17,18 @@ from typing import Any
 
 import tomlkit
 
+from graylog_mcp import field_checks
 from graylog_mcp.backends import Graylog
 from graylog_mcp.client import GraylogError
-from graylog_mcp.config import ConfigError, Workload, parse_monitors, parse_workloads, workload_dict
+from graylog_mcp.config import (
+    Config,
+    ConfigError,
+    InstanceConfig,
+    Workload,
+    parse_monitors,
+    parse_workloads,
+    workload_dict,
+)
 from graylog_mcp.explorer import gate, open_scope
 from graylog_mcp.links import validate_links
 from graylog_mcp.setup import configfile
@@ -32,6 +42,10 @@ AUTHOR: ContextVar[str] = ContextVar("configuration_author", default="agent")
 MAX_BODY = 512_000
 MAX_STEPS = 30
 MAX_STEP_TEXT = 200
+LIST_KINDS = ("workloads", "monitors")  # proposal kinds whose payload is one instance's whole list
+# InstanceConfig attributes the config file sets that a running server takes up without a restart
+LOCAL_SETTINGS = (*LIST_KINDS, *dict.fromkeys(k.split(".")[0] for k in configfile.INVESTIGATION_SETTINGS))
+STALE = "the settings this proposal changes have changed since it was made; propose again to preserve those edits"
 log = logging.getLogger(__name__)
 
 
@@ -52,8 +66,12 @@ def database():
                 "before_text TEXT NOT NULL, after_text TEXT, changed REAL, "
                 "before_hash TEXT NOT NULL, after_hash TEXT)"
             )
-            if "steps" not in {r["name"] for r in con.execute("PRAGMA table_info(proposals)")}:
+            columns = {r["name"] for r in con.execute("PRAGMA table_info(proposals)")}
+            if "steps" not in columns:
                 con.execute("ALTER TABLE proposals ADD COLUMN steps TEXT NOT NULL DEFAULT '[]'")
+            # Rows from before 'touched' keep the old rule: any change to the file makes them stale.
+            if "touched" not in columns:
+                con.execute("ALTER TABLE proposals ADD COLUMN touched TEXT NOT NULL DEFAULT ''")
             con.execute(
                 "CREATE TABLE IF NOT EXISTS monitor_states (target TEXT NOT NULL, operation TEXT NOT NULL, "
                 "body TEXT NOT NULL, PRIMARY KEY(target, operation))"
@@ -79,6 +97,28 @@ def config_hash(path: Path) -> str:
     return hashlib.sha256(json.dumps(merged, sort_keys=True).encode()).hexdigest()
 
 
+def _updates(app: App, current: Config, strict: bool) -> dict[str, InstanceConfig]:
+    """The loaded instances with their local settings taken from ``current``; with ``strict``, an instance whose
+    connection changed or that is gone refuses them all, else it is left as loaded."""
+    updates = {}
+    for name, old in app.config.instances.items():
+        incoming = current.instances.get(name)
+        if incoming is None or incoming.url != old.url:
+            if strict:
+                raise ToolInputError("instance connection changed; reload this server before configuring operations")
+            continue
+        updates[name] = replace(old, **{key: getattr(incoming, key) for key in LOCAL_SETTINGS})
+    return updates
+
+
+def _apply(app: App, updates: dict[str, InstanceConfig]) -> None:
+    for name, updated in updates.items():
+        if updated.service_fields != app.config.instances[name].service_fields:
+            app.focus_cache.pop(name, None)  # resolved with the old service field
+        app.config.instances[name] = updated
+        app.instances[name].cfg = updated
+
+
 def refresh(app: App, *, strict: bool = True) -> None:
     """An admin approval must be visible to already-running stdio and shared-server Apps."""
     try:
@@ -89,27 +129,55 @@ def refresh(app: App, *, strict: bool = True) -> None:
         if not path.is_file():
             raise ConfigError("configuration file is missing")
         current = configfile.validate(configfile.load_raw(path), source=str(path), base_dir=path.parent)
-        updates = {}
-        for name, old in app.config.instances.items():
-            incoming = current.instances.get(name)
-            if incoming is None or incoming.url != old.url:
-                raise ToolInputError("instance connection changed; reload this server before configuring operations")
-            updates[name] = replace(old, workloads=incoming.workloads, monitors=incoming.monitors)
+        updates = _updates(app, current, strict=True)
     except (OSError, ConfigError, ToolInputError):
         if strict:
             raise
         log.warning("Cannot refresh operation settings; keeping the loaded configuration", exc_info=True)
         return
     # Apply only after every loaded instance has passed validation.
-    for name, updated in updates.items():
-        app.config.instances[name] = updated
-        app.instances[name].cfg = updated
+    _apply(app, updates)
 
 
-def target(app: App, instance: str) -> str:
+def sync(app: App) -> None:
+    """Take up settings approved in another process (the admin page, another client) when the file has changed
+    since this App last looked. Called before every tool call, so it costs one stat when nothing changed."""
+    try:
+        path = config_path(app, require_file=False)
+        stat = path.stat()
+    except (ToolInputError, OSError):
+        return
+    stamp = (stat.st_mtime_ns, stat.st_size)
+    # no stamp yet: the file may have changed between loading the App and its first tool call
+    if app.config_stamp != stamp:
+        refresh(app, strict=False)
+    app.config_stamp = stamp
+
+
+def target(app: App, instance: str, scope: str | None = None) -> str:
+    """Where proposals for an instance, or for a whole group with ``scope='group:<g>'``, are kept."""
+    if scope and scope.startswith("group:"):
+        return hashlib.sha256(f"{config_path(app, require_file=False)}\0{scope}".encode()).hexdigest()
     cfg = app.config.instance(instance)
     # A proposal for a removed/replaced environment cannot cross to another target with the same name.
     return hashlib.sha256(f"{config_path(app, require_file=False)}\0{cfg.name}\0{cfg.url}".encode()).hexdigest()
+
+
+def targets(app: App, instance: str) -> tuple[str, ...]:
+    """The instance's own target, and its group's when it has one."""
+    cfg = app.config.instance(instance)
+    own = target(app, cfg.name)
+    return (own, target(app, cfg.name, f"group:{cfg.group}")) if cfg.group else (own,)
+
+
+def _row(con: sqlite3.Connection, app: App, instance: str, id: str) -> sqlite3.Row:
+    keys = targets(app, instance)
+    row = con.execute(
+        f"SELECT * FROM proposals WHERE id=? AND target IN ({','.join('?' * len(keys))})", (id, *keys)
+    ).fetchone()
+    if row is None:
+        raise ToolInputError("proposal not found for this configuration and instance")
+    return row
 
 
 def settings_hash(cfg: Any) -> str:
@@ -120,9 +188,66 @@ def settings_hash(cfg: Any) -> str:
     ).hexdigest()
 
 
+def setting_value(cfg: InstanceConfig, key: str) -> Any:
+    """What one instance uses for a setting, as JSON; also its workloads and monitors."""
+    if key == "workloads":
+        return [workload_dict(w) for w in cfg.workloads]
+    if key == "monitors":
+        return [monitor_dict(m) for m in cfg.monitors]
+    return field_checks.setting_value(cfg, key)
+
+
+def scope_instances(config: Config, scope: str) -> list[InstanceConfig]:
+    kind, _, name = scope.partition(":")
+    return [c for c in config.instances.values() if (c.group == name if kind == "group" else c.name == name)]
+
+
+class Snapshot:
+    """The config file as it is now: the tables written in it, and what the server loads from it."""
+
+    def __init__(self, path: Path):
+        self.path = path
+        self.text = path.read_text(encoding="utf-8")
+        try:
+            self.raw = tomllib.loads(self.text)
+        except tomllib.TOMLDecodeError as exc:
+            raise ConfigError(f"{path}: invalid TOML: {exc}") from None
+        self.config = configfile.validate(self.raw, source=str(path), base_dir=path.parent)
+        self._digests: dict[tuple[str, tuple[str, ...]], str] = {}
+
+    def values(self, scope: str, keys: list[str]) -> dict[str, Any]:
+        return {key: configfile.scope_value(self.raw, scope, key) for key in keys}
+
+    def digest(self, scope: str, keys: list[str]) -> str:
+        """The settings as written at the scope and as each of its instances uses them, includes applied: a
+        change anywhere else in the config leaves it as it is."""
+        memo = (scope, tuple(keys))
+        if memo not in self._digests:
+            used = {c.name: {k: setting_value(c, k) for k in keys} for c in scope_instances(self.config, scope)}
+            body = json.dumps([self.values(scope, keys), used], sort_keys=True, default=str)
+            self._digests[memo] = hashlib.sha256(body.encode()).hexdigest()
+        return self._digests[memo]
+
+
+def _touched(row: sqlite3.Row) -> dict[str, Any] | None:
+    return json.loads(row["touched"]) if row["touched"] else None
+
+
+def _undoable(row: sqlite3.Row, snap: Snapshot, digest: str) -> bool:
+    """Undo restores what an approval replaced, so only while what it wrote is still there."""
+    if row["status"] != "approved":
+        return False
+    if (row["after_text"], row["after_hash"]) == (snap.text, digest):
+        return True
+    touched = _touched(row)
+    return touched is not None and snap.digest(touched["scope"], touched["keys"]) == touched.get("after_digest")
+
+
 def _view(row: sqlite3.Row) -> dict[str, Any]:
+    touched = _touched(row)
     return {
         **{k: row[k] for k in ("id", "instance", "created", "author", "kind", "status", "changed")},
+        "scope": touched["scope"] if touched else f"instance:{row['instance']}",
         "payload": json.loads(row["payload"]),
         "evidence": json.loads(row["evidence"]),
         "steps": json.loads(row["steps"]),
@@ -130,16 +255,20 @@ def _view(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def status(app: App, instance: str | None = None) -> dict[str, Any]:
+    from graylog_mcp.field_settings import effective
+
     refresh(app)
     gl = app.gl(instance)
     workloads = [workload_dict(w) for w in gl.cfg.workloads]
     monitors = [monitor_dict(m) for m in gl.cfg.monitors]
+    fields = effective(app, gl.cfg)
     # Status is still useful without a file, but there can be no writable proposals.
     try:
-        key = target(app, gl.cfg.name)
+        keys = targets(app, gl.cfg.name)
     except ToolInputError:
         return {
             "instance": gl.cfg.name,
+            "fields": fields,
             "workloads": workloads,
             "monitors": monitors,
             "proposals": [],
@@ -147,21 +276,19 @@ def status(app: App, instance: str | None = None) -> dict[str, Any]:
             "writable": False,
         }
     path = config_path(app)
-    current, digest = path.read_text(encoding="utf-8"), config_hash(path)
+    snap, digest = Snapshot(path), config_hash(path)
     with database() as con:
-        # Undo restores what an approval replaced, so only the one that left the config as it is can be undone.
-        proposals = [
-            {
-                **_view(r),
-                "undoable": r["status"] == "approved" and (r["after_text"], r["after_hash"]) == (current, digest),
-            }
-            for r in con.execute("SELECT * FROM proposals WHERE target=? ORDER BY created DESC LIMIT 100", (key,))
-        ]
-        states = [json.loads(r[0]) for r in con.execute("SELECT body FROM monitor_states WHERE target=?", (key,))]
+        rows = con.execute(
+            f"SELECT * FROM proposals WHERE target IN ({','.join('?' * len(keys))}) ORDER BY created DESC LIMIT 100",
+            keys,
+        ).fetchall()
+        states = [json.loads(r[0]) for r in con.execute("SELECT body FROM monitor_states WHERE target=?", keys[:1])]
+    proposals = [{**_view(r), "undoable": _undoable(r, snap, digest)} for r in rows]
     active = {m.operation for m in gl.cfg.monitors}
     signature = settings_hash(gl.cfg)
     return {
         "instance": gl.cfg.name,
+        "fields": fields,
         "workloads": workloads,
         "monitors": monitors,
         "proposals": proposals,
@@ -187,14 +314,45 @@ def _entry(data: Any, name: str, effective: dict[str, Any]) -> Any:
     return data.setdefault("groups", {}).setdefault(group, {}).setdefault("environments", {}).setdefault(env, {})
 
 
-def _render_change(path: Path, before: str, instance: str, kind: str, payload: Any, only_change: bool = False) -> str:
+def _write(document: Any, scope: str, values: dict[str, Any], effective: dict[str, Any]) -> Any:
+    """The document with each value set at the scope; None removes a setting so it is inherited."""
+    kind, _, name = scope.partition(":")
+    if kind == "instance":
+        # The table an environment's own settings go in, also when the environment comes from an include.
+        entry = _entry(document, name, effective)
+        for key in LIST_KINDS:
+            if key in values:
+                if values[key] is None:
+                    entry.pop(key, None)
+                else:
+                    entry[key] = values[key]
+    rest = {k: "" if v is None else v for k, v in values.items() if k not in LIST_KINDS}
+    return configfile.write_scope(document, scope, rest) if rest else document
+
+
+def _changes(kind: str, payload: Any) -> dict[str, Any]:
+    """A proposal's payload as settings to write; an empty field setting means: remove it here, inherit."""
+    if kind in LIST_KINDS:
+        return {kind: payload}
+    return {key: None if value in (None, "", []) else value for key, value in payload.items()}
+
+
+def render_change(path: Path, before: str, scope: str, kind: str, payload: Any, only_change: bool = False) -> str:
     """The config text after the change; with only_change, just the tables the change sets."""
     document = tomlkit.parse(before)
     effective = configfile.merged(document.unwrap(), path.parent)
-    if only_change:
-        document = tomlkit.document()
-    _entry(document, instance, effective)[kind] = payload
-    return tomlkit.dumps(document)
+    values = _changes(kind, payload)
+    if not only_change:
+        return tomlkit.dumps(_write(document, scope, values, effective))
+    removed = sorted(k for k, v in values.items() if v is None and k not in LIST_KINDS)
+    kept = {k: v for k, v in values.items() if v is not None or k in LIST_KINDS}
+    text = tomlkit.dumps(_write(tomlkit.document(), scope, kept, effective)) if kept else ""
+    return text + "".join(f"# {key}: removed at {scope}, inherited from a wider scope\n" for key in removed)
+
+
+def _restore(path: Path, text: str, scope: str, values: dict[str, Any]) -> str:
+    document = tomlkit.parse(text)
+    return tomlkit.dumps(_write(document, scope, values, configfile.merged(document.unwrap(), path.parent)))
 
 
 def _unchanged(path: Path, row: sqlite3.Row, undo: bool) -> str:
@@ -205,6 +363,17 @@ def _unchanged(path: Path, row: sqlite3.Row, undo: bool) -> str:
     if current != expected or config_hash(path) != expected_hash:
         raise ToolInputError("config has changed since this proposal; propose again to preserve those edits")
     return current
+
+
+def _approvable(path: Path, row: sqlite3.Row) -> tuple[str, str]:
+    """The config text a pending proposal applies to, and its scope; refused when what it touches has changed."""
+    touched = _touched(row)
+    if touched is None:
+        return _unchanged(path, row, undo=False), f"instance:{row['instance']}"
+    snap = Snapshot(path)
+    if snap.digest(touched["scope"], touched["keys"]) != touched["before_digest"]:
+        raise ToolInputError(STALE)
+    return snap.text, touched["scope"]
 
 
 def needing_extractor(row: sqlite3.Row) -> list[str]:
@@ -227,15 +396,13 @@ def preview(app: App, instance: str, id: str) -> dict[str, Any]:
     refresh(app)
     path = config_path(app)
     with database() as con:
-        row = con.execute("SELECT * FROM proposals WHERE id=? AND target=?", (id, target(app, instance))).fetchone()
-    if row is None:
-        raise ToolInputError("proposal not found for this configuration and instance")
+        row = _row(con, app, instance, id)
     if row["status"] != "pending":
         raise ToolInputError(f"a {row['status']} proposal writes nothing")
     refuse_unready(row)
-    current = _unchanged(path, row, undo=False)
+    current, scope = _approvable(path, row)
     payload = json.loads(row["payload"])
-    text = _render_change(path, current, instance, row["kind"], payload, only_change=True)
+    text = render_change(path, current, scope, row["kind"], payload, only_change=True)
     return {"id": id, "kind": row["kind"], "toml": text}
 
 
@@ -265,28 +432,39 @@ def propose(
     app: App,
     instance: str,
     kind: str,
-    payload: list[dict[str, Any]],
+    payload: Any,
     evidence: Any,
     before: str,
     author: str | None = None,
     steps: list[dict[str, str]] | None = None,
+    scope: str | None = None,
 ) -> dict[str, Any]:
+    """Save a pending change of ``kind`` at ``scope`` (default the instance; 'group:<g>' for field settings)."""
     path = config_path(app)
-    if path.read_text(encoding="utf-8") != before:
+    snap = Snapshot(path)
+    if snap.text != before:
         raise ToolInputError("config changed during validation; propose again against the current config")
     if len(json.dumps([payload, evidence]).encode()) > MAX_BODY:
         raise ToolInputError("proposal is too large (maximum 512 KB)")
-    text = _render_change(path, before, instance, kind, payload)
+    scope = scope or f"instance:{instance}"
+    text = render_change(path, before, scope, kind, payload)
     configfile.validate_text(text, base_dir=path.parent)
+    keys = [kind] if kind in LIST_KINDS else list(payload)
+    touched = {
+        "scope": scope,
+        "keys": keys,
+        "before": snap.values(scope, keys),
+        "before_digest": snap.digest(scope, keys),
+    }
     id = uuid.uuid4().hex[:16]
     with database() as con, con:
         con.execute(
             "INSERT INTO proposals "
-            "(id,target,instance,created,author,kind,status,payload,evidence,before_text,before_hash,steps) "
-            "VALUES (?,?,?,?,?,?,'pending',?,?,?,?,?)",
+            "(id,target,instance,created,author,kind,status,payload,evidence,before_text,before_hash,steps,touched) "
+            "VALUES (?,?,?,?,?,?,'pending',?,?,?,?,?,?)",
             (
                 id,
-                target(app, instance),
+                target(app, instance, scope),
                 instance,
                 time.time(),
                 author or AUTHOR.get(),
@@ -296,12 +474,14 @@ def propose(
                 before,
                 config_hash(path),
                 json.dumps(steps or []),
+                json.dumps(touched),
             ),
         )
     return {
         "id": id,
         "status": "pending",
         "instance": instance,
+        "scope": scope,
         "kind": kind,
         "payload": payload,
         "evidence": evidence,
@@ -314,38 +494,51 @@ def decide(app: App, instance: str, id: str, action: str) -> dict[str, Any]:
     with database() as con:
         # The write transaction serializes approve/reject/undo across CLI, MCP and admin processes.
         con.execute("BEGIN IMMEDIATE")
-        row = con.execute("SELECT * FROM proposals WHERE id=? AND target=?", (id, target(app, instance))).fetchone()
-        if row is None:
-            raise ToolInputError("proposal not found for this configuration and instance")
+        row = _row(con, app, instance, id)
         expected_status = "approved" if action == "undo" else "pending"
         new_status = {"approve": "approved", "reject": "rejected", "undo": "undone"}[action]
         if row["status"] == new_status:
             return {"id": id, "status": new_status}  # retry after a lost response
         if row["status"] != expected_status:
             raise ToolInputError(f"cannot {action} a {row['status']} proposal")
+        touched = _touched(row)
         if action == "approve":
             refuse_unready(row)
-        if action != "reject":
-            current = _unchanged(path, row, action == "undo")
-            if action == "undo":
+            current, scope = _approvable(path, row)
+            text = render_change(path, current, scope, row["kind"], json.loads(row["payload"]))
+        elif action == "undo":
+            current = path.read_text(encoding="utf-8")
+            if current == row["after_text"]:
+                text = row["before_text"]  # nothing else changed: the exact file it replaced
+            elif touched is None:
+                current = _unchanged(path, row, undo=True)
                 text = row["before_text"]
+            elif Snapshot(path).digest(touched["scope"], touched["keys"]) != touched.get("after_digest"):
+                raise ToolInputError(STALE.replace("this proposal changes", "this approval wrote"))
             else:
-                text = _render_change(path, current, instance, row["kind"], json.loads(row["payload"]))
+                text = _restore(path, current, touched["scope"], touched["before"])
+        if action == "approve":
+            # what this approval replaces, which the undo shortcut puts back whole: an unrelated edit made between
+            # proposing and approving is in it, so undo keeps that edit
+            con.execute(
+                "UPDATE proposals SET before_text=?, before_hash=? WHERE id=?", (current, config_hash(path), id)
+            )
+        if action != "reject":
             # save_text validates includes and repository restrictions and keeps a backup.
             configfile.save_text(path, text)
             con.execute("UPDATE proposals SET after_text=? WHERE id=?", (text if action == "approve" else current, id))
             if action == "approve":
                 con.execute("UPDATE proposals SET after_hash=? WHERE id=?", (config_hash(path), id))
+                if touched is not None:
+                    touched["after_digest"] = Snapshot(path).digest(touched["scope"], touched["keys"])
+                    con.execute("UPDATE proposals SET touched=? WHERE id=?", (json.dumps(touched), id))
         con.execute("UPDATE proposals SET status=?, changed=? WHERE id=?", (new_status, time.time(), id))
-        if action != "reject":
-            con.execute("DELETE FROM monitor_states WHERE target=?", (target(app, instance),))
+        if action != "reject" and row["kind"] in LIST_KINDS:
+            con.execute("DELETE FROM monitor_states WHERE target=?", (row["target"],))
         con.commit()
     # A stdio App lives across calls. Apply the approved local settings immediately there too.
-    cfg = configfile.validate(configfile.load_raw(path), source=str(path), base_dir=path.parent).instances[instance]
-    old = app.instances[instance].cfg
-    updated = replace(old, workloads=cfg.workloads, monitors=cfg.monitors)
-    app.config.instances[instance] = updated
-    app.instances[instance].cfg = updated
+    current_config = configfile.validate(configfile.load_raw(path), source=str(path), base_dir=path.parent)
+    _apply(app, _updates(app, current_config, strict=False))
     return {"id": id, "status": new_status}
 
 
@@ -401,16 +594,27 @@ async def configure(
     steps: list[dict[str, Any]] | None = None,
     id: str = "",
     range: str = "24h",
+    settings: dict[str, Any] | None = None,
+    scope: str = "instance",
 ) -> dict[str, Any]:
+    from graylog_mcp import field_settings
+
     refresh(app)
     gl = app.gl(instance)
     if action == "check":
         result = await check(app, gl.cfg.name, range)
+        async with gate(gl):
+            result["fields"] = await field_settings.upkeep(app, gl, range)
+        result["ok"] = result["ok"] and all(f["state"] in ("ok", "unchecked") for f in result["fields"])
     elif action == "status":
         result = status(app, gl.cfg.name)
         for proposal in result["proposals"]:
             if proposal["status"] != "pending":
                 del proposal["steps"]  # the admin page's record; they would crowd older history out of the answer
+    elif action == "detect_fields":
+        result = await field_settings.detect_fields(app, gl, range)
+    elif action == "propose_fields":
+        result = await field_settings.propose_fields(app, gl, settings, scope, evidence, steps, range)
     elif action in ("approve", "reject", "undo"):
         if not id:
             raise ToolInputError(f"{action} requires id")
@@ -476,7 +680,8 @@ async def configure(
             )
     else:
         raise ToolInputError(
-            "action must be status, check, propose_operations, propose_monitor, approve, reject or undo"
+            "action must be status, check, detect_fields, propose_fields, propose_operations, propose_monitor, "
+            "approve, reject or undo"
         )
     return bounded(app, result)
 

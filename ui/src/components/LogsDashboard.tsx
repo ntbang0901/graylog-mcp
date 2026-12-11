@@ -365,6 +365,7 @@ function Endpoints({
     };
     return (
         <>
+            {e.note && <p class="inline-msg">{e.note}</p>}
             <div class="table-wrap">
                 <table class="lg-api">
                     <thead>

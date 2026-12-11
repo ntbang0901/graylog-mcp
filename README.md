@@ -884,7 +884,8 @@ Clients that do not start the server inside the repository (Claude Desktop) need
   in one click (*Save anyway* if Graylog cannot be reached), names the environment from the URL
   (`graylog-uat.acme.com` gives `uat`) and saves the token or password to your per-user secrets file;
 - **Log fields**: settings per scope, with detection from your logs in the same page: suggestions next to the
-  value in effect, applied to the scope you are editing;
+  value in effect, proposed for an environment or a group (written directly for the global scope), and the
+  [agent's proposals](#log-fields-with-an-agent) to approve, reject or undo;
 - **Redaction**: toggle country packs, add custom patterns and allow-list entries, and see live which rules
   mask your sample text;
 - **Playground**: run any tool against any environment and see the exact output, its size and an
@@ -1303,6 +1304,42 @@ metadata check and a smoke test in a clean environment, and a Docker build with 
 scans the code and workflows; Dependabot keeps dependencies and actions current. See
 [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 
+## Log fields with an agent
+
+Most tools read the field settings: `root_cause`, `trace_request`, `aggregate kind='errors'`, `compare_periods`, the
+Logs dashboard and the safe rewrites. The defaults fit few sites, and `graylog-mcp detect` only knows common field
+names. A locally connected agent can look at the values instead, follow one request across services, read the
+project's logging code and ask you what the logs cannot say. It proposes; you approve.
+
+On **Log fields**, choose the environment and click **Copy prompt for your agent**, or ask the agent directly. It
+starts from `configure(action="detect_fields")` (detect's suggestions, each checked), confirms each setting with
+`describe`, `aggregate kind='top'` and `trace_request`, then calls `configure(action="propose_fields",
+settings={...}, evidence=[...], steps=[...], instance=...)` with only the keys to change; an empty value removes a
+setting at that scope so it is inherited. `scope="group"` sets it for every environment of the group, checked on each.
+Allowed keys: `service_fields`, `trace_fields`, `version_fields`, `latency_fields`, `latency_unit`,
+`endpoint_fields`, `status_fields`, `error_query`, `business_error_query`, `technical_error_query`, `change_query`,
+`group_fields.exception`, `group_fields.logger`, `default_fields` and `slow_ms`; connection, redaction, timezone and
+auth settings are refused.
+
+Each value is checked on the logs before it is saved:
+
+| Setting | Refused when | Warning when |
+|---|---|---|
+| any field | absent from the field list | on under 1% of the messages |
+| service | | one value, or 50 and more |
+| trace | | no sampled id appears in two services |
+| latency | not numeric | the unit does not fit the values (a median of 0.2 ms) |
+| status | values are not HTTP codes | |
+| error, business, technical, change query | invalid | matches nothing, or more than half of the logs |
+| exception, logger | | values do not look like class names |
+
+The proposal waits as pending, like an operation source: approve, reject, preview the TOML and undo on **Log
+fields** or in chat. `configure(action="status")` shows each setting in use and where it comes from (default, global,
+environment, group, instance). Detect's **Apply** on an environment or a group also makes a proposal; on the global
+scope or a shared environment it still writes directly. `configure(action="check")` and the Overview's checks report
+approved field settings that stopped working: a field that is gone, coverage that collapsed, a query that now matches
+nothing.
+
 ## Operations and watchlist
 
 The **Operations** page breaks an environment down by service, operation (API or consumer), and function. Each log
@@ -1318,7 +1355,9 @@ Return to Operation sources to review and approve the proposal. The agent uses `
 to 200 characters each); the proposal card shows them under "What the agent did". The server checks matching messages,
 field coverage within that log type, numeric latency/status, and a normalized route preview.
 Nothing changes until you approve the proposal in chat or on **Operation sources**. The page supports reject,
-history and undo; undo refuses to overwrite intervening edits. Approval preserves comments and formatting outside
+history and undo. A proposal goes stale only when the settings it changes were edited since it was made; undo puts back
+only what the approval wrote, keeps every other edit, and is refused once those settings were edited. An approval
+reaches running servers on their next tool call, without a restart. Approval preserves comments and formatting outside
 the changed settings. For environments defined in an include file, it adds an override in the main file using the
 same table layout; the include file is left intact. Proposals replace the complete source list for one
 instance. The manual JSON editor uses the same validation and approval path.

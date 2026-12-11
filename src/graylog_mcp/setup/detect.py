@@ -16,9 +16,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from graylog_mcp.backends import Graylog
-from graylog_mcp.backends.base import COUNT, MessageQuery
+from graylog_mcp.backends.base import COUNT, MessageQuery, is_number_type
 from graylog_mcp.client import GraylogError
 from graylog_mcp.config import GROUP_FIELD_NAMES, Workload
+from graylog_mcp.field_checks import MAX_SERVICES, is_http_status, splits_services
 from graylog_mcp.timerange import resolve_range
 from graylog_mcp.tools import App, and_queries, escape_field
 
@@ -57,7 +58,6 @@ CANDIDATES: dict[str, list[str]] = {
     "level": ["level", "severity", "log_level", "loglevel", "levelname", "Severity", "log.level"],
 }  # fmt: skip
 MAX_ERROR_SHARE = 0.5  # an error-code field on more of a log type's lines than this does not mean failure
-NUMERIC_TYPES = {"long", "int", "integer", "double", "float", "short", "byte", "scaled_float", "numeric"}
 _FRAME_PKG = re.compile(r"\bat ((?:[a-z][\w]*\.){2,})[A-Z$][\w$]*")
 _FRAMEWORK = (
     "java.", "javax.", "jdk.", "sun.", "com.sun.", "kotlin.", "kotlinx.", "scala.", "org.springframework.",
@@ -114,14 +114,6 @@ def app_packages_from_traces(texts: list[str], limit: int = 3) -> list[str]:
     return [p for p, n in counts.most_common(limit) if n >= 2]
 
 
-def is_http_status(value: Any) -> bool:
-    """200 or "200"; a field named status often holds words (success, active) instead."""
-    try:
-        return 100 <= int(str(value)) <= 599
-    except ValueError:
-        return False
-
-
 def error_query_for(level_field: str, values: list[tuple[Any, int]]) -> tuple[str, str]:
     """Error query and the reason, from the observed values of the level field."""
     field = escape_field(level_field)
@@ -171,18 +163,18 @@ async def detect(app: App, gl: Graylog, range: str = "24h") -> dict[str, Any]:
     services = ranked("service_fields", 0.2)
     traces = ranked("trace_fields", 0.01)
     versions = ranked("version_fields", 0.2)
-    latencies = [f for f in ranked("latency_fields", 0.01) if (fields.get(f) or "numeric") in NUMERIC_TYPES]
+    latencies = [f for f in ranked("latency_fields", 0.01) if is_number_type(fields.get(f) or None)]
     exceptions, loggers, levels = ranked("exception", 0.0001), ranked("logger", 0.05), ranked("level", 0.2)
     endpoints, statuses = ranked("endpoint_fields", 0.01), ranked("status_fields", 0.01)
 
     # a service field must split the logs into a handful of values, not one or thousands
     sample_fields = list(dict.fromkeys([*services[:4], *versions[:2], *traces[:1], *exceptions[:1], *levels[:1],
                                         *endpoints[:3], *statuses[:3]]))  # fmt: skip
-    sampled = await asyncio.gather(*(samples(f, 50) for f in sample_fields))
+    sampled = await asyncio.gather(*(samples(f, MAX_SERVICES) for f in sample_fields))
     sample_values = dict(zip(sample_fields, sampled, strict=True))
-    services = [f for f in services if 2 <= len(sample_values.get(f, [])) < 50] or services[:1]
+    services = [f for f in services if splits_services(len(sample_values.get(f, [])))] or services[:1]
     # a route template has few values; a path with ids in it has thousands, so it comes after
-    endpoints = sorted(endpoints[:3], key=lambda f: len(sample_values.get(f, [])) >= 50)
+    endpoints = sorted(endpoints[:3], key=lambda f: len(sample_values.get(f, [])) >= MAX_SERVICES)
     statuses = [f for f in statuses[:3] if sample_values.get(f) and all(is_http_status(v) for v, _ in sample_values[f])]
 
     error_query, error_reason = None, None

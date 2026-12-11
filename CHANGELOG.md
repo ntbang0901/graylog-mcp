@@ -6,6 +6,28 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- The agent sets up log fields: `configure(action="detect_fields")` starts from detect's suggestions, and
+  `configure(action="propose_fields")` proposes field settings for one environment or a whole group. Each value is
+  checked on the logs (a missing field, a non-numeric latency, a status without HTTP codes or an invalid query refuses
+  it; low coverage, a service field with one value or thousands, a trace id that links no services, a latency unit
+  that does not fit and a query matching nothing or most logs warn) and waits for approval in chat or on Log fields.
+  `status` shows each setting in use and where it comes from; `check` and the Overview report approved ones that
+  stopped working. Detect's Apply on an environment or a group makes a proposal too.
+
+### Changed
+- A pending proposal goes stale only when the settings it changes were edited since, not on any edit of the config;
+  undo puts back only what the approval wrote and keeps other edits.
+- An approval made on the admin page or by another client reaches a running server on its next tool call.
+
+### Fixed
+- A field stored as text no longer fails a whole search with "not supported for aggregation [percentiles]". The log
+  explorer and the RCA timeline take the first `latency_fields` entry that is a number (`elapsed_ms` rather than a
+  `duration_ms` logged as text). A percentile, sum, average, min or max over a text field is left out of any
+  aggregation, also when only an older index maps it as text, and the result says so in its `note`, which the Logs
+  dashboard, Operations and monitor checks show above the missing figures; a workload or
+  monitor latency and a proposed `latency_fields` stored as text are refused with that reason.
+
 ## [0.6.1] - 2026-12-10
 
 ### Added

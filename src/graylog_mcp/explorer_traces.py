@@ -5,10 +5,8 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from graylog_mcp.backends import Graylog
 from graylog_mcp.backends.base import COUNT, MessageQuery, Metric
 from graylog_mcp.explorer import MAX_LIMIT, any_of, epoch_ms, gate, nothing, open_scope
-from graylog_mcp.setup.detect import NUMERIC_TYPES
 from graylog_mcp.tools import App, ToolInputError, escape_field, phrase
 
 MAX_TRACE_MESSAGES = 1000
@@ -31,7 +29,7 @@ async def traces(
         out.update(traces=[], hint=f"none of the trace fields {list(s.gl.cfg.trace_fields)} is in these logs")
         return out
     limit = max(1, min(int(limit), MAX_LIMIT))
-    level = "level" if "level" in await s.gl.field_names() and await _numeric(s.gl, "level") else None
+    level = "level" if "level" in await s.gl.field_names() and await s.gl.is_numeric("level") else None
     metrics = [COUNT, Metric("min", "timestamp"), Metric("max", "timestamp", sort="desc")]
     if level:
         metrics.append(Metric("min", level))  # syslog: the lower, the worse
@@ -71,11 +69,6 @@ async def traces(
         })  # fmt: skip
     out["traces"] = found
     return out
-
-
-async def _numeric(gl: Graylog, field: str) -> bool:
-    kind = next((f.get("type") for f in await gl.fields() if f.get("name") == field), None)
-    return kind is None or str(kind) in NUMERIC_TYPES
 
 
 async def trace(

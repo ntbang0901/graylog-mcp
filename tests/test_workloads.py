@@ -179,12 +179,35 @@ async def test_conflicting_proposal_and_undo_preserve_newer_edits(setup):
     await configuration.configure(app, action="approve", id=first["id"])
     with pytest.raises(ToolInputError, match="changed"):
         await configuration.configure(app, action="approve", id=second["id"])
-    path.write_text(path.read_text() + "\n# user edit\n")
+    # an edit elsewhere in the file: undo removes only what the approval wrote and keeps the edit
+    path.write_text("# user edit\n" + path.read_text())
+    assert (await configuration.configure(app, action="undo", id=first["id"]))["status"] == "undone"
+    assert "user edit" in path.read_text() and app.gl(None).cfg.workloads == ()
+    assert "workloads" not in configfile.load_raw(path)["instances"]["main"]
+    assert (await configuration.configure(app, action="reject", id=second["id"]))["status"] == "rejected"
+    assert (await configuration.configure(app, action="reject", id=second["id"]))["status"] == "rejected"
+
+
+async def test_an_edit_of_the_settings_an_approval_wrote_blocks_its_undo(setup):
+    app, _, path = setup
+    p = await propose(app)
+    await configuration.configure(app, action="approve", id=p["id"])
+    data = configfile.load_raw(path)
+    data["instances"]["main"]["workloads"] = SOURCES[:1]
+    configfile.save(path, data)
     with pytest.raises(ToolInputError, match="changed"):
-        await configuration.configure(app, action="undo", id=first["id"])
-    assert "user edit" in path.read_text()
-    assert (await configuration.configure(app, action="reject", id=second["id"]))["status"] == "rejected"
-    assert (await configuration.configure(app, action="reject", id=second["id"]))["status"] == "rejected"
+        await configuration.configure(app, action="undo", id=p["id"])
+    assert len(configfile.load_raw(path)["instances"]["main"]["workloads"]) == 1
+    assert not next(x for x in configuration.status(app)["proposals"] if x["id"] == p["id"])["undoable"]
+
+
+async def test_a_pending_proposal_stays_approvable_after_an_unrelated_edit(setup):
+    app, _, path = setup
+    p = await propose(app)
+    path.write_text(path.read_text() + '\n# user edit\ntimezone = "Asia/Ho_Chi_Minh"\n')
+    assert (await configuration.configure(app, action="approve", id=p["id"]))["status"] == "approved"
+    text = path.read_text()
+    assert "# user edit" in text and len(configfile.load_raw(path)["instances"]["main"]["workloads"]) == 2
 
 
 async def test_validation_checks_source_local_fields_and_numeric_latency(setup):
@@ -656,9 +679,17 @@ async def test_included_config_edits_cannot_be_overwritten_by_a_pending_proposal
     configfile.save(path, data)
     p = await propose(app)
     include.write_text('[instances.main]\ndescription = "newer edit"\n')
-    with pytest.raises(ToolInputError, match="changed"):
-        await configuration.configure(app, action="approve", id=p["id"])
+    # approval writes the main file only, so an edit in the include survives it
+    assert (await configuration.configure(app, action="approve", id=p["id"]))["status"] == "approved"
     assert "newer edit" in include.read_text()
+    # an include that changes what the proposal touches makes it stale
+    await configuration.configure(app, action="undo", id=p["id"])
+    q = await propose(app)
+    edited = configfile.render({"instances": {"main": {"description": "newer edit", "workloads": SOURCES[:1]}}})
+    include.write_text(edited)
+    with pytest.raises(ToolInputError, match="have changed"):
+        await configuration.configure(app, action="approve", id=q["id"])
+    assert include.read_text() == edited
 
 
 async def test_checker_lifecycle_is_used_by_standalone_and_shared_admin(setup, monkeypatch):
@@ -1040,10 +1071,12 @@ async def test_preview_refuses_what_approval_refuses(setup):
     first = await propose(app)
     with pytest.raises(ToolInputError, match="not found"):
         configuration.preview(app, "main", "nope")
-    path.write_text(path.read_text() + "\n# edited by hand\n")
-    with pytest.raises(ToolInputError, match="config has changed"):
+    data = configfile.load_raw(path)
+    data["instances"]["main"]["workloads"] = SOURCES[:1]
+    configfile.save(path, data)
+    with pytest.raises(ToolInputError, match="have changed"):
         configuration.preview(app, "main", first["id"])
-    with pytest.raises(ToolInputError, match="config has changed"):
+    with pytest.raises(ToolInputError, match="have changed"):
         await configuration.configure(app, action="approve", id=first["id"])
 
 

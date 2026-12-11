@@ -7,11 +7,12 @@ import { pathToFileURL } from "node:url";
 import { stripTypeScriptTypes } from "node:module";
 
 const output = await mkdtemp(join(tmpdir(), "graylog-operations-ui-"));
-for (const name of ["operations", "store", "api", "router", "heavy"]) {
+const modules = ["operations", "store", "api", "router", "heavy", "fields"];
+for (const name of modules) {
     let source = stripTypeScriptTypes(
         await readFile(new URL(`../src/${name}.ts`, import.meta.url), "utf8"),
     );
-    for (const dependency of ["operations", "store", "api", "router", "heavy"])
+    for (const dependency of modules)
         source = source.replaceAll(
             `"./${dependency}"`,
             `"./${dependency}.mjs"`,
@@ -2576,4 +2577,246 @@ test("the check summary counts what needs attention", () => {
         "1 source broken · 2 sources to look at · 1 monitor needs attention",
     );
     assert.equal(operations.sourceStatusLabel("unverified"), "not checked");
+});
+
+const fieldsInUse = {
+    service_fields: { value: ["source"], from: "default" },
+    trace_fields: { value: ["trace_id"], from: "group" },
+    error_query: { value: "level:<=3", from: "global" },
+};
+const fieldProposal = (payload, evidence, extra = {}) => ({
+    ...proposal("fields", payload, evidence),
+    scope: "group:acme",
+    ...extra,
+});
+
+test("a field proposal becomes one card per setting, with what it replaces and each environment's check", () => {
+    const view = operations.proposalView(
+        fieldProposal(
+            { service_fields: ["app"], trace_fields: [] },
+            {
+                author_evidence: [
+                    {
+                        setting: "service_fields",
+                        reason: "app names 6 services",
+                    },
+                    { summary: "detected and confirmed with aggregate" },
+                    { setting: "version_fields", note: "not proposed" },
+                ],
+                range: "24h",
+                validation: [
+                    {
+                        instance: "acme-prod",
+                        settings: [
+                            {
+                                setting: "service_fields",
+                                value: ["app"],
+                                status: "ready",
+                                problems: [],
+                                warnings: [],
+                                fields: [{ field: "app", coverage_pct: 98.5 }],
+                                samples: { app: ["orders-api", "billing"] },
+                                distinct_values: 6,
+                            },
+                            {
+                                setting: "trace_fields",
+                                value: ["trace_id"],
+                                status: "warning",
+                                problems: [],
+                                warnings: [
+                                    "field 'trace_id' is on 0.4% of the messages",
+                                ],
+                                sampled_ids: 5,
+                                ids_across_services: 3,
+                            },
+                        ],
+                    },
+                    {
+                        instance: "acme-test",
+                        unchecked: "not loaded by this server",
+                    },
+                ],
+            },
+        ),
+        { workloads: [], monitors: [], fields: fieldsInUse },
+    );
+    assert.equal(view.range, "24h");
+    assert.equal(view.reason, "detected and confirmed with aggregate");
+    const [service, trace] = view.fields;
+    assert.deepEqual(
+        {
+            setting: service.setting,
+            label: service.label,
+            current: service.current,
+            from: service.from,
+            proposed: service.proposed,
+            removes: service.removes,
+            reason: service.reason,
+        },
+        {
+            setting: "service_fields",
+            label: "Service name fields",
+            current: "source",
+            from: "default",
+            proposed: "app",
+            removes: false,
+            reason: "app names 6 services",
+        },
+    );
+    assert.deepEqual(service.checks[0], {
+        instance: "acme-prod",
+        status: "ready",
+        value: "app",
+        coverage: [{ field: "app", pct: 98.5 }],
+        samples: ["app: orders-api, billing"],
+        facts: ["6 distinct values"],
+        warnings: [],
+        problems: [],
+        note: "",
+    });
+    assert.deepEqual(
+        service.checks.map((c) => [c.instance, c.status, c.note]),
+        [
+            ["acme-prod", "ready", ""],
+            ["acme-test", "unchecked", "not loaded by this server"],
+        ],
+    );
+    assert.equal(trace.removes, true);
+    assert.equal(trace.proposed, "");
+    assert.equal(trace.from, "group");
+    assert.equal(trace.checks[0].status, "warning");
+    assert.equal(trace.checks[0].value, "trace_id");
+    assert.deepEqual(trace.checks[0].facts, [
+        "3 of 5 sampled ids reach a second service",
+    ]);
+    // An entry for a setting the proposal does not hold stays readable as raw evidence
+    assert.deepEqual(JSON.parse(view.raw), {
+        author_evidence: [{ setting: "version_fields", note: "not proposed" }],
+    });
+    assert.deepEqual(view.sources, []);
+    assert.deepEqual(view.monitors, []);
+});
+
+test("a field check reads queries, medians and an empty query, and derives a missing status", () => {
+    const view = operations.proposalView(
+        fieldProposal(
+            {
+                error_query: "level:<=3",
+                technical_error_query: "",
+                latency_fields: ["took"],
+            },
+            {
+                author_evidence: [{ from: "Detect on the Log fields page" }],
+                validation: [
+                    {
+                        instance: "acme-prod",
+                        settings: [
+                            {
+                                setting: "error_query",
+                                value: "level:<=3",
+                                problems: [],
+                                warnings: [],
+                                matches: 120,
+                                matches_pct: 2.5,
+                            },
+                            {
+                                setting: "technical_error_query",
+                                value: "",
+                                problems: [],
+                                warnings: [],
+                                note: "empty: derived from the status field",
+                            },
+                            {
+                                setting: "latency_fields",
+                                value: ["took"],
+                                problems: [],
+                                warnings: ["a warning"],
+                                median: { took: 42 },
+                            },
+                        ],
+                    },
+                ],
+            },
+        ),
+        { workloads: [], monitors: [] },
+    );
+    const [query, technical, latency] = view.fields;
+    assert.equal(query.current, "");
+    assert.equal(query.from, "");
+    assert.equal(query.checks[0].status, "ready");
+    assert.deepEqual(query.checks[0].facts, ["matches 120 lines (2.5%)"]);
+    assert.equal(technical.removes, true);
+    assert.equal(
+        technical.checks[0].note,
+        "empty: derived from the status field",
+    );
+    assert.equal(latency.checks[0].status, "warning");
+    assert.deepEqual(latency.checks[0].facts, ["median of took 42"]);
+    assert.deepEqual(JSON.parse(view.raw), {
+        author_evidence: [{ from: "Detect on the Log fields page" }],
+    });
+});
+
+test("a field proposal is approvable with warnings, and blocked only by a validation problem", () => {
+    const checked = (settings) =>
+        fieldProposal(
+            { service_fields: ["app"] },
+            { validation: [{ instance: "acme-prod", settings }] },
+        );
+    assert.equal(
+        operations.approveBlocker(
+            checked([
+                {
+                    setting: "service_fields",
+                    problems: [],
+                    warnings: ["'app' has a single value"],
+                },
+            ]),
+        ),
+        "",
+    );
+    assert.equal(
+        operations.approveBlocker(
+            fieldProposal(
+                { service_fields: ["app"] },
+                { validation: [{ instance: "acme-test", unchecked: "x" }] },
+            ),
+        ),
+        "",
+    );
+    assert.equal(
+        operations.approveBlocker(
+            checked([
+                {
+                    setting: "service_fields",
+                    problems: [
+                        "field 'app' is not in the field list of these logs",
+                    ],
+                    warnings: [],
+                },
+            ]),
+        ),
+        "validation found problems: acme-prod service_fields: field 'app' is not in the field list of these logs. Propose again with values these logs carry.",
+    );
+});
+
+test("a proposal card is titled by its kind and says which environments a field proposal changes", () => {
+    assert.deepEqual(
+        ["workloads", "monitors", "fields"].map(operations.proposalTitle),
+        ["Operation sources", "Watchlist", "Log fields"],
+    );
+    assert.equal(
+        operations.proposalScopeText(fieldProposal({}, {})),
+        "all environments of group acme",
+    );
+    assert.equal(
+        operations.proposalScopeText(
+            fieldProposal({}, {}, { scope: "instance:acme-prod" }),
+        ),
+        "this environment",
+    );
+    assert.equal(
+        operations.proposalScopeText(proposal("fields", {}, {})),
+        "this environment",
+    );
 });

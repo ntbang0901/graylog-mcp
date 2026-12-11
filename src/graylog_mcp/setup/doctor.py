@@ -138,7 +138,30 @@ async def check_instance(app: App, gl: Graylog) -> list[Check]:
             )
     except GraylogError as exc:
         out.append(Check("error query", "fail", str(exc), "fix error_query (Lucene syntax)", name))
+    out.extend(await _field_settings(app, gl))
     return out
+
+
+async def _field_settings(app: App, gl: Graylog) -> list[Check]:
+    """The field settings the config writes that stopped working (a field gone, a query matching nothing)."""
+    from graylog_mcp.field_settings import upkeep  # imports the configuration machinery, which imports setup
+
+    try:
+        found = await upkeep(app, gl, "24h")
+    except GraylogError:
+        return []  # the connection and search checks above already say why
+    fix = "propose a fix with configure(action='propose_fields') or on the Log fields page"
+    return [
+        Check(
+            f"field setting {f['setting']}",
+            "fail" if f["state"] == "broken" else "warn",
+            f"set at {f['from']}: {'; '.join([*f['problems'], *f['warnings']])}",
+            fix,
+            gl.cfg.name,
+        )
+        for f in found
+        if f["state"] in ("broken", "warning")
+    ]
 
 
 def check_redaction(config: Config) -> Check:
