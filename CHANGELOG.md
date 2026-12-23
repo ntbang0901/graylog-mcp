@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Code mode, phase 0: a spike that runs scripts calling the read-only operations in a Monty sandbox
+  (`tests/test_code_mode_spike.py`, findings in `docs/code-mode-spike.md`). `pydantic-monty` is an optional extra,
+  `graylog-mcp[code]`; nothing a model sees changes yet.
+
 ## [0.6.2] - 2026-12-11
 
 ### Added

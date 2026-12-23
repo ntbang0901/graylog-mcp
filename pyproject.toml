@@ -40,9 +40,15 @@ Changelog = "https://github.com/ntbang0901/graylog-mcp/blob/main/CHANGELOG.md"
 [project.scripts]
 graylog-mcp = "graylog_mcp.__main__:main"
 
+[project.optional-dependencies]
+code = [
+    "pydantic-monty>=1.7,<2",
+]
+
 [dependency-groups]
 dev = [
     "mypy>=2.4.0",
+    "pydantic-monty>=1.7,<2",
     "pytest>=8",
     "pytest-asyncio>=0.24",
     "pytest-cov>=7.1.0",
